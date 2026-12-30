@@ -9,9 +9,7 @@ from coinpilot_ai.charts.settings import IndicatorEditDialog
 from coinpilot_ai.charts.state import drawing
 from coinpilot_ai.trading.panel import RiskDialog
 from coinpilot_ai.charts.canvas import CandleChart
-from coinpilot_ai.market.depth import MarketMicro
 from coinpilot_ai.ui.common import AccountTabs
-from PyQt6.QtCore import QObject, pyqtSignal
 from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import QWidget
 
@@ -81,24 +79,6 @@ def test_chart_preserves_qwidget_position_methods(app):
         assert chart.size().width() == chart.width()
     finally:
         chart.deleteLater()
-
-
-def test_micro_socket_lifecycle_preserves_qobject_disconnect(app):
-    class Service(QObject):
-        updated = pyqtSignal(str)
-
-    micro = MarketMicro(Service())
-    calls = []
-    try:
-        connection = micro.changed.connect(lambda: calls.append(True))
-        micro.changed.emit()
-        assert calls == [True]
-        assert micro.disconnect(connection)
-        micro.stop()
-        micro.changed.emit()
-        assert calls == [True]
-    finally:
-        micro.deleteLater()
 
 
 def test_account_tabs_support_both_qt_overloads_and_keywords(app):

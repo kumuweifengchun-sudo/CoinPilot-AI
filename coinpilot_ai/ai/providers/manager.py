@@ -12,7 +12,7 @@ from ..transport import RequestHandle
 
 
 class CredentialReader(Protocol):
-    def read(self, key: str) -> object: ...
+    def read(self, key: str, /) -> object: ...
 
 
 class ProviderManager:

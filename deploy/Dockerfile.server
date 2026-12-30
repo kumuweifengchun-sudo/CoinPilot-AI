@@ -1,0 +1,30 @@
+FROM python:3.13-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app
+
+WORKDIR /app
+
+# 仅安装服务端依赖，不安装 PyQt6 与图形库，保持镜像轻量
+RUN pip install --no-cache-dir \
+    "fastapi>=0.115,<1" \
+    "uvicorn[standard]>=0.32,<1" \
+    "httpx>=0.28,<1" \
+    "psycopg[binary]>=3.2,<4" \
+    "psycopg-pool>=3.2,<4"
+
+COPY pyproject.toml /app/pyproject.toml
+COPY coinpilot_ai /app/coinpilot_ai
+
+RUN useradd --create-home --shell /usr/sbin/nologin coinpilot \
+    && chown -R coinpilot:coinpilot /app
+
+USER coinpilot
+
+EXPOSE 8000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)" || exit 1
+
+CMD ["uvicorn", "coinpilot_ai.server.app:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]

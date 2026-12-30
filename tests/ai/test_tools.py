@@ -40,12 +40,15 @@ def business(tmp_path: Path, app: QApplication) -> Iterator[CockpitService]:
 
 
 def execute(service: CockpitService, app: QApplication, name: str, arguments: dict[str, JsonValue],
-            *, account: bool = False, history: bool = False) -> ToolResult:
+            *, account: bool = False, history: bool = False,
+            permission_mode: str = "plan", environment: str | None = None) -> ToolResult:
     chat = service.ai_chat
     assert chat is not None
     results: list[ToolResult] = []
+    env = environment if environment is not None else service.environment
+    mode = "copilot" if permission_mode == "copilot" else ("autonomous" if permission_mode == "autonomous" else "plan")
     chat.registry.execute(ToolCall("call", name, arguments),
-                          ToolContext(service.scope, service.environment, time.time(), account, history), results.append)
+                          ToolContext(service.scope, env, time.time(), account, history, mode), results.append)
     deadline = time.monotonic() + 3
     while not results and time.monotonic() < deadline:
         app.processEvents()
@@ -54,16 +57,98 @@ def execute(service: CockpitService, app: QApplication, name: str, arguments: di
     return results[0]
 
 
-def test_builtin_tool_set_has_no_actual_trading(business: CockpitService) -> None:
+def test_builtin_tool_set_respects_three_permission_modes(business: CockpitService, app: QApplication) -> None:
     chat = business.ai_chat
     assert chat is not None
-    context = ToolContext(business.scope, business.environment, time.time())
-    public_names = {validate_text(schema["name"], "name") for schema in chat.registry.schemas(context)}
-    assert "get_candles" in public_names and "create_order_draft" in public_names
-    assert "get_account_summary" not in public_names and "get_trade_history" not in public_names
-    all_names = {validate_text(schema["name"], "name") for schema in chat.registry.schemas(ToolContext(business.scope, business.environment, time.time(), True, True))}
-    assert len(all_names) == 17
-    assert not all_names & {"submit_order", "cancel_order", "close_position", "set_leverage"}
+    plan_ctx = ToolContext(business.scope, business.environment, time.time(), False, False, "plan")
+    plan_public = {validate_text(schema["name"], "name") for schema in chat.registry.schemas(plan_ctx)}
+    assert "get_candles" in plan_public and "create_order_draft" in plan_public
+    assert "get_account_summary" not in plan_public and "get_trade_history" not in plan_public
+    assert not plan_public & {"propose_order", "propose_trade_action", "execute_order", "cancel_order", "close_position", "set_leverage"}
+
+    plan_all = {validate_text(schema["name"], "name") for schema in chat.registry.schemas(
+        ToolContext(business.scope, business.environment, time.time(), True, True, "plan")
+    )}
+    assert len(plan_all) == 16
+    assert not plan_all & {"propose_order", "propose_trade_action", "execute_order", "cancel_order", "close_position", "set_leverage"}
+
+    copilot_names = {validate_text(schema["name"], "name") for schema in chat.registry.schemas(
+        ToolContext(business.scope, business.environment, time.time(), True, True, "copilot")
+    )}
+    assert {"propose_order", "propose_trade_action"}.issubset(copilot_names)
+    assert not copilot_names & {"execute_order", "cancel_order", "close_position", "set_leverage"}
+
+    auto_names = {validate_text(schema["name"], "name") for schema in chat.registry.schemas(
+        ToolContext(business.scope, business.environment, time.time(), True, True, "autonomous")
+    )}
+    assert {"propose_order", "propose_trade_action", "execute_order", "cancel_order", "close_position", "set_leverage"}.issubset(auto_names)
+
+    # replay 与 manual 作用域下即使传 autonomous 也绝不暴露执行工具
+    for blocked_env in ("replay", "manual"):
+        blocked_names = {validate_text(schema["name"], "name") for schema in chat.registry.schemas(
+            ToolContext(f"{blocked_env}:x", blocked_env, time.time(), True, True, "autonomous")
+        )}
+        assert not blocked_names & {"propose_order", "propose_trade_action", "execute_order", "cancel_order", "close_position", "set_leverage"}
+
+    # 硬守卫拒绝越权执行
+    assert not execute(business, app, "propose_order", {
+        "instrument": "BTC-USDT-SWAP", "action": "open", "direction": "long",
+        "order_type": "market", "margin": "cross", "size": "1",
+    }, permission_mode="plan").ok
+    assert not execute(business, app, "execute_order", {
+        "instrument": "BTC-USDT-SWAP", "action": "open", "direction": "long",
+        "order_type": "market", "margin": "cross", "size": "1",
+    }, permission_mode="copilot").ok
+
+
+def test_copilot_proposal_and_autonomous_execution_respect_risk_and_kill_switch(business: CockpitService, app: QApplication) -> None:
+    inst = "BTC-USDT-SWAP"
+    business.specs[inst] = {
+        "instId": inst, "state": "live", "ctType": "linear", "settleCcy": "USDT",
+        "ctVal": "0.01", "ctMult": "1", "lotSz": "1", "minSz": "1", "tickSz": "0.1",
+    }
+    now = time.time()
+    business.quotes[inst] = {"price": "50000.0", "source": "okx", "time": now}
+    business.account = {"time": now, "posMode": "net_mode", "acctLv": "2"}
+    business.balance = {"totalEq": "10000", "availEq": "10000", "upl": "0"}
+    posts: list[tuple[str, dict[str, object]]] = []
+    business.backend.configure(enabled=True, base_url="https://example.invalid", token="tok-1234567890")
+    def fake_submit(env: str, payload_data: dict[str, object], callback) -> None:
+        posts.append((env, dict(payload_data)))
+        callback({"status": "filled", "order_id": "ord-1"}, None)
+    business.backend.submit_execution_order = fake_submit  # type: ignore[method-assign]
+
+    # Co-pilot 生成提案但不立即下单
+    prop_res = execute(business, app, "propose_order", {
+        "instrument": inst, "action": "open", "direction": "long",
+        "order_type": "market", "margin": "cross", "size": "1", "stop_loss": "48500.0",
+    }, permission_mode="copilot")
+    assert prop_res.ok and prop_res.data["proposal"] is True and not posts
+
+    # Autonomous 下超专属预算（2 张 = 1000 > 600）被风控拦截
+    business.save_risk_policy({"require_stop_loss": True, "ai_autonomous_max_order_usdt": "600"})
+    over = execute(business, app, "execute_order", {
+        "instrument": inst, "action": "open", "direction": "long",
+        "order_type": "market", "margin": "cross", "size": "2", "stop_loss": "48500.0",
+    }, permission_mode="autonomous")
+    assert not over.ok and "AI_AUTONOMOUS_BUDGET_LIMIT" in over.warnings[0] and not posts
+
+    # 急停激活下拒绝 Autonomous 下单
+    business.set_kill_switch(True, "test")
+    blocked = execute(business, app, "execute_order", {
+        "instrument": inst, "action": "open", "direction": "long",
+        "order_type": "market", "margin": "cross", "size": "1", "stop_loss": "48500.0",
+    }, permission_mode="autonomous")
+    assert not blocked.ok and not posts
+
+    # 解除急停且在预算内 -> 直接提交并写审计日志
+    business.set_kill_switch(False)
+    ok_res = execute(business, app, "execute_order", {
+        "instrument": inst, "action": "open", "direction": "long",
+        "order_type": "market", "margin": "cross", "size": "1", "stop_loss": "48500.0",
+    }, permission_mode="autonomous")
+    assert ok_res.ok and len(posts) == 1
+    assert any(item["type"] == "ai_autonomous_order" for item in business.audit_logs())
 
 
 @pytest.mark.parametrize("name,arguments", [
@@ -121,7 +206,6 @@ def test_decimal_position_plan_and_editable_draft_only(business: CockpitService,
     assert plan.ok and Decimal(str(plan.data["contracts"])) == 1000 and Decimal(str(plan.data["planned_loss"])) == 100
     draft = execute(business, app, "create_order_draft", {"instrument": inst, "action": "open", "direction": "long", "order_type": "limit", "margin": "cross", "size": "10", "price": "100", "stop_loss": "90", "take_profit": "120"})
     assert draft.ok and isinstance(draft.data["draft"], dict) and draft.data["draft"]["source"] == "ai"
-    assert business.trading.prepared == {}
     assert business.store.list("local_order", business.scope) == []
 
 
@@ -161,16 +245,20 @@ plotshape(buy)
     assert values.data["output_types"] == {"average": "float", "buy": "bool"}
 
 
-def test_history_permissions_scope_and_report_pin(business: CockpitService, app: QApplication) -> None:
+def test_history_permissions_scope_and_removed_alerts_tool(business: CockpitService, app: QApplication) -> None:
     now = time.time()
-    business.store.put("event", "event-id", {"time": now, "name": "测试提醒", "instrument": "BTC-USDT-SWAP"}, business.scope)
-    business.store.put("event", "other", {"time": now, "name": "别的账户"}, "live:other")
-    business.store.put("report", "report-id", {"time": now, "answer": "历史分析", "status": "complete", "api_key": "fake-only"}, business.scope)
-    assert not execute(business, app, "get_alerts", {}).ok
-    events = execute(business, app, "get_alerts", {"event_id": "event-id"}, history=True)
-    assert events.ok and "测试提醒" in str(events.data) and "别的账户" not in str(events.data)
-    report = execute(business, app, "get_trade_review", {"report_id": "report-id"}, history=True)
-    assert report.ok and "历史分析" in str(report.data) and "fake-only" not in str(report.data)
+    business.store.put("fills", "1", {"billId": "1", "tradeId": "1", "ordId": "o1", "instId": "BTC-USDT-SWAP",
+                                        "fillTime": str(int(now * 1000) - 60000), "ts": str(int(now * 1000) - 60000),
+                                        "side": "buy", "posSide": "net", "mgnMode": "cross", "fillSz": "1", "fillPx": "60000",
+                                        "fillPnl": "0", "fee": "-1", "feeCcy": "USDT"}, business.scope)
+    business.store.put("fills", "2", {"billId": "2", "tradeId": "2", "ordId": "o2", "instId": "ETH-USDT-SWAP",
+                                        "fillTime": str(int(now * 1000) - 60000), "ts": str(int(now * 1000) - 60000),
+                                        "side": "buy", "posSide": "net", "mgnMode": "cross", "fillSz": "1", "fillPx": "3000",
+                                        "fillPnl": "0", "fee": "-1", "feeCcy": "USDT"}, "live:other")
+    assert not execute(business, app, "get_alerts", {}, history=True).ok
+    history = execute(business, app, "get_trade_history", {}, history=True)
+    assert history.ok and "BTC-USDT-SWAP" in str(history.data) and "ETH-USDT-SWAP" not in str(history.data)
+    assert not execute(business, app, "get_trade_history", {}, history=False).ok
 
 
 def test_registry_timeout_size_and_scope_change(app: QApplication) -> None:

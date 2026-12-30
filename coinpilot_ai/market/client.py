@@ -11,7 +11,7 @@ from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkProxy, QNetworkReply,
 
 from coinpilot_ai.ui.qt import require
 from coinpilot_ai.core.config import DEFAULT_CONFIG, ICON_CACHE_DIR, SOURCE_LABELS, normalize_symbol, validate_config
-from .providers import SOURCE_NAMES, SOURCE_ORDER, parse_price, parse_provider_price, price_url, split_symbol
+from .providers import SOURCE_NAMES, SOURCE_ORDER, parse_provider_price, price_url, split_symbol
 from .streaming import PriceStream
 
 
@@ -27,10 +27,11 @@ class MarketClient(QObject):
     icons_finished = pyqtSignal(int, int)
 
     def __init__(self, cache_dir=ICON_CACHE_DIR, parent=None, manager=None, source="auto", streaming=True,
-                 stream_factory: Callable[..., PriceStream] = PriceStream):
+                 stream_factory: Callable[..., PriceStream] = PriceStream, cloud_relay=None):
         super().__init__(parent)
         self.cache_dir = Path(cache_dir)
         self.manager = manager if manager is not None else QNetworkAccessManager(self)
+        self.cloud_relay = cloud_relay
         self.pending = {}
         self.generations = {"price": 0, "icon": 0}
         self.closed = False
@@ -67,7 +68,10 @@ class MarketClient(QObject):
         self.manager.clearConnectionCache()
         self.proxy_config = proxy_config
 
-    def _request(self, kind, symbol, url, provider=None):
+    def set_cloud_relay(self, cloud_relay):
+        self.cloud_relay = cloud_relay
+
+    def _request(self, kind, symbol, url, provider=None, headers=None):
         key = (kind, symbol)
         if self.closed or key in self.pending:
             return
@@ -75,6 +79,9 @@ class MarketClient(QObject):
         request.setTransferTimeout(3000 if kind == "price" else 8000)
         from coinpilot_ai.core.version import VERSION
         request.setRawHeader(b"User-Agent", f"CoinPilotAI/{VERSION}".encode("ascii"))
+        if headers:
+            for header_key, header_val in headers.items():
+                request.setRawHeader(str(header_key).encode("ascii"), str(header_val).encode("ascii"))
         reply = require(self.manager.get(request))
         self.pending[key] = reply
         generation = self.generations[kind]
@@ -178,6 +185,9 @@ class MarketClient(QObject):
             if not image.isNull():
                 self.icon_ready.emit(symbol, image)
                 self.icon_counts[0] += 1
+            elif self.cloud_relay is not None and getattr(self.cloud_relay, "configured", False):
+                icon_url, icon_headers = self.cloud_relay.icon_target(base)
+                self._request("icon", symbol, icon_url, headers=icon_headers)
             else:
                 self._request("icon", symbol, f"https://bin.bnbstatic.com/static/assets/logos/{base}.png")
         self.loading_icons = False

@@ -3,16 +3,18 @@ from coinpilot_ai.ui.qt import require
 import sys
 
 from PyQt6.QtCore import QEvent, QPoint, QSize, Qt
-from PyQt6.QtWidgets import (QAbstractButton, QApplication, QButtonGroup, QDockWidget, QHBoxLayout,
+from PyQt6.QtWidgets import (QAbstractButton, QApplication, QButtonGroup, QDockWidget, QFrame, QHBoxLayout,
                             QLabel, QMenu, QToolButton, QWidget)
 
+from coinpilot_ai.trading.models import account_balance_metrics
+from coinpilot_ai.ui.common import divider, set_badge_tone, status_badge
 from coinpilot_ai.ui.icons import application_icon, icon
-from coinpilot_ai.ui.theme import SPACING_XS, SPACING_SM, SPACING_MD, color
+from coinpilot_ai.ui.theme import SPACING_XS, SPACING_SM, SPACING_MD, color, _rgba
 from coinpilot_ai.ui.typography import font
 
 
 class WorkbenchTitleBar(QWidget):
-    HEIGHT = 48
+    HEIGHT = 50
 
     def __init__(self, owner, pages):
         super().__init__(owner)
@@ -22,53 +24,151 @@ class WorkbenchTitleBar(QWidget):
         self.setFixedHeight(self.HEIGHT)
         row = QHBoxLayout(self)
         row.setContentsMargins(SPACING_MD, 0, SPACING_SM, 0)
-        row.setSpacing(SPACING_XS)
+        row.setSpacing(SPACING_SM)
+
         self.logo = QLabel()
         self.logo.setFixedSize(24, 24)
         self.logo.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         row.addWidget(self.logo)
+
         self.brand = QLabel('币航')
-        self.brand.setFont(font(16, bold=True))
+        self.brand.setFont(font(15, bold=True))
         self.brand.setObjectName('brandTitle')
         self.brand.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         row.addWidget(self.brand)
-        row.addSpacing(SPACING_MD)
+
+        nav_sep = divider(Qt.Orientation.Vertical)
+        nav_sep.setFixedHeight(20)
+        row.addWidget(nav_sep)
+
+        self.nav_cluster = QFrame()
+        self.nav_cluster.setObjectName('titleNavCluster')
+        self.nav_cluster.setFixedHeight(34)
+        nav_row = QHBoxLayout(self.nav_cluster)
+        nav_row.setContentsMargins(2, 2, 2, 2)
+        nav_row.setSpacing(2)
+
         self.view_button = QToolButton()
         self.view_button.setText('视图')
         self.view_button.setAccessibleName('视图')
+        self.view_button.setProperty('navItem', True)
+        self.view_button.setFixedHeight(28)
+        self.view_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.view_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.view_menu = QMenu(self)
         self.view_button.setMenu(self.view_menu)
         self.view_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+
         self.group = QButtonGroup(self)
         self.navigation = []
-        for index, text in enumerate(('工作台', '复盘', '设置')):
-            button = QToolButton()
-            button.setText(text)
-            button.setAccessibleName(text)
-            button.setCheckable(True)
-            self.group.addButton(button, index)
-            row.addWidget(button)
-            self.navigation.append(button)
-            if index == 1:
-                row.addWidget(self.view_button)
+        for index, text in enumerate(('工作台', '量化', '复盘', '设置')):
+            btn = QToolButton()
+            btn.setText(text)
+            btn.setAccessibleName(text)
+            btn.setCheckable(True)
+            btn.setProperty('navItem', True)
+            btn.setFixedHeight(28)
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.group.addButton(btn, index)
+            nav_row.addWidget(btn)
+            self.navigation.append(btn)
+            if index == 2:
+                nav_row.addWidget(self.view_button)
+        row.addWidget(self.nav_cluster, 0, Qt.AlignmentFlag.AlignVCenter)
+
         self.group.idClicked.connect(pages.setCurrentIndex)
         pages.currentChanged.connect(self.sync_page)
         self.sync_page(pages.currentIndex())
-        row.addStretch()
-        self.caption = QLabel(owner.windowTitle())
-        self.caption.setObjectName('windowCaption')
+
+        row.addStretch(1)
+        self.balance_badge = QToolButton()
+        self.balance_badge.setObjectName('titleBalanceBadge')
+        self.balance_badge.setText('总余额 —')
+        self.balance_badge.setAccessibleName('交易账户总余额（点击查看历史变化）')
+        self.balance_badge.setFont(font(12, bold=True, latin=True))
+        self.balance_badge.setFixedHeight(28)
+        self.balance_badge.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.balance_badge.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.balance_badge.setToolTip('等待同步交易账户余额…\n点击查看资金历史变化')
+        self.balance_badge.clicked.connect(self._open_balance_history)
+        row.addWidget(self.balance_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.caption = status_badge(owner.windowTitle() or 'CoinPilot AI', 'neutral')
+        self.caption.setFixedHeight(28)
         self.caption.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        row.addWidget(self.caption)
-        owner.windowTitleChanged.connect(self.caption.setText)
-        row.addStretch()
+        row.addWidget(self.caption, 0, Qt.AlignmentFlag.AlignVCenter)
+        owner.windowTitleChanged.connect(self._sync_caption)
+
+        self.kill_switch_button = QToolButton()
+        self.kill_switch_button.setCheckable(True)
+        self.kill_switch_button.setText('急停')
+        self.kill_switch_button.setAccessibleName('全局一键急停')
+        self.kill_switch_button.setToolTip('一键阻断所有自动策略、AI 执行与手工新开仓')
+        self.kill_switch_button.setFixedHeight(28)
+        self.kill_switch_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.kill_switch_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.kill_switch_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.kill_switch_button.setIconSize(QSize(14, 14))
+        self.kill_switch_button.clicked.connect(self._toggle_kill_switch)
+        row.addWidget(self.kill_switch_button, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        win_sep = divider(Qt.Orientation.Vertical)
+        win_sep.setFixedHeight(18)
+        row.addWidget(win_sep, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        win_row = QHBoxLayout()
+        win_row.setContentsMargins(0, 0, 0, 0)
+        win_row.setSpacing(2)
         self.minimize_button = self.window_button('最小化', owner.showMinimized)
         self.maximize_button = self.window_button('最大化', self.toggle_maximized)
         self.close_button = self.window_button('关闭（后台继续运行）', owner.close)
         self.close_button.setObjectName('windowClose')
-        for button in (self.minimize_button, self.maximize_button, self.close_button):
-            row.addWidget(button)
+        for btn in (self.minimize_button, self.maximize_button, self.close_button):
+            win_row.addWidget(btn)
+        row.addLayout(win_row)
         owner.installEventFilter(self)
         self.apply_theme()
+
+    def _sync_caption(self, title: str) -> None:
+        service = getattr(self.owner, 'service', None)
+        env = getattr(service, 'environment', None)
+        tone = 'live' if env == 'live' else 'demo' if env == 'demo' else 'neutral'
+        set_badge_tone(self.caption, title or 'CoinPilot AI', tone)
+
+    def _open_balance_history(self) -> None:
+        opener = getattr(self.owner, 'open_balance_history', None)
+        if callable(opener):
+            opener()
+
+    def sync_balance(self) -> None:
+        service = getattr(self.owner, 'service', None)
+        if service is None:
+            self.balance_badge.setText('总余额 —')
+            self.balance_badge.setToolTip('等待同步交易账户余额…\n点击查看资金历史变化')
+            return
+        balance = getattr(service, 'balance', None)
+        total_eq, avail_eq, upl = account_balance_metrics(balance) if isinstance(balance, dict) else (None, None, None)
+        if total_eq is None:
+            self.balance_badge.setText('总余额 —')
+            err = str(getattr(service, 'account_error', '') or '')
+            self.balance_badge.setToolTip((err or '等待同步交易账户余额…') + '\n点击查看资金历史变化')
+            return
+        self.balance_badge.setText(f'总余额 {total_eq:,.2f} U')
+        lines = [f'{getattr(service, "environment_label", "账户")} · 交易账户总余额：{total_eq:,.2f} U']
+        if avail_eq is not None:
+            lines.append(f'可用余额：{avail_eq:,.2f} U')
+        if upl is not None:
+            sign = '+' if upl > 0 else ''
+            lines.append(f'未实现盈亏：{sign}{upl:,.2f} U')
+        positions = getattr(service, 'positions', None)
+        if isinstance(positions, list):
+            lines.append(f'当前持仓：{len(positions)} 项')
+        err = str(getattr(service, 'account_error', '') or '')
+        if err:
+            lines.append(f'提示：{err}')
+        lines.append('点击查看资金历史变化')
+        self.balance_badge.setToolTip('\n'.join(lines))
 
     def bind_workspace(self, workspace):
         self.view_menu.addActions(list(workspace.actions.values()))
@@ -76,14 +176,16 @@ class WorkbenchTitleBar(QWidget):
         self.view_menu.addAction('工作区设置…', lambda: self.owner.open_settings('工作区布局'))
 
     def window_button(self, text, callback):
-        button = QToolButton()
-        button.setFixedSize(40, self.HEIGHT - SPACING_SM)
-        button.setProperty('windowControl', True)
-        button.setIconSize(QSize(18, 18))
-        button.setAccessibleName(text)
-        button.setToolTip(text)
-        button.clicked.connect(callback)
-        return button
+        btn = QToolButton()
+        btn.setFixedSize(34, 28)
+        btn.setProperty('windowControl', True)
+        btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn.setIconSize(QSize(15, 15))
+        btn.setAccessibleName(text)
+        btn.setToolTip(text)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.clicked.connect(callback)
+        return btn
 
     def sync_page(self, index):
         if 0 <= index < len(self.navigation):
@@ -98,22 +200,59 @@ class WorkbenchTitleBar(QWidget):
         self.close_button.setIcon(icon('window-close'))
 
     def apply_theme(self):
+        accent_subtle = _rgba(color("accent"), 0.18)
+        accent_border = _rgba(color("accent"), 0.42)
         self.setStyleSheet(
             f'QWidget#workbenchTitleBar {{background:{color("surface")}; border-bottom:1px solid {color("border")};}}'
-            'QToolButton {border:1px solid transparent; border-radius:4px; padding:8px 16px; background:transparent;}'
-            'QToolButton[windowControl="true"] {padding:0;}'
-            f'QToolButton:hover {{background:{color("surface_hover")};}}'
-            f'QToolButton:pressed {{background:{color("surface_selected")};}}'
-            f'QToolButton:checked {{background:{color("surface_selected")};color:{color("text")};font-weight:600;}}'
-            f'QToolButton:focus {{border-color:{color("focus")};}}'
-            f'QToolButton:disabled {{color:{color("text_muted")};background:{color("surface")};}}'
+            f'QFrame#titleNavCluster {{background:{color("background")}; border:1px solid {color("border")}; border-radius:8px;}}'
+            f'QToolButton[navItem="true"] {{border:1px solid transparent; border-radius:6px; padding:0 14px; background:transparent; color:{color("text_muted")}; font-size:13px; font-weight:500;}}'
+            f'QToolButton[navItem="true"]:hover {{background:{color("surface_hover")}; color:{color("text")};}}'
+            f'QToolButton[navItem="true"]:checked {{background:{accent_subtle}; border-color:{accent_border}; color:{color("text")}; font-weight:600;}}'
             'QToolButton::menu-indicator {width:0;}'
-            f'QLabel#windowCaption {{color:{color("text_muted")};}}'
-            f'QLabel#brandTitle {{color:{color("text")};font-size:16px;font-weight:600;}}'
+            f'QToolButton[windowControl="true"] {{padding:0; border:none; border-radius:6px; background:transparent;}}'
+            f'QToolButton[windowControl="true"]:hover {{background:{color("surface_hover")};}}'
+            f'QToolButton[windowControl="true"]:pressed {{background:{color("surface_selected")};}}'
+            f'QLabel#brandTitle {{color:{color("text")}; font-size:15px; font-weight:600; letter-spacing:0.3px;}}'
+            f'QToolButton#titleBalanceBadge {{background:{color("surface_raised")}; border:1px solid {color("border")}; border-radius:10px; padding:0 11px; color:{color("text")}; font-size:12px; font-weight:600;}}'
+            f'QToolButton#titleBalanceBadge:hover {{background:{color("surface_hover")}; border-color:{accent_border};}}'
+            f'QToolButton#titleBalanceBadge:pressed {{background:{accent_subtle};}}'
             f'QToolButton#windowClose:hover {{background:{color("negative")};}}'
-            f'QToolButton#windowClose:pressed {{background:{color("warning")};}}')
+            f'QToolButton#windowClose:pressed {{background:{color("warning")};}}'
+        )
         self.logo.setPixmap(application_icon().pixmap(QSize(24, 24), self.devicePixelRatioF()))
+        self._sync_caption(self.owner.windowTitle())
+        self.sync_balance()
         self.sync_controls()
+        self.sync_kill_switch()
+
+    def _toggle_kill_switch(self):
+        service = getattr(self.owner, 'service', None)
+        if service is None:
+            return
+        active = self.kill_switch_button.isChecked()
+        service.set_kill_switch(active, '标题栏一键急停' if active else '')
+        self.sync_kill_switch()
+
+    def sync_kill_switch(self):
+        service = getattr(self.owner, 'service', None)
+        active = bool(service is not None and getattr(service, 'kill_switch_active', False))
+        self.kill_switch_button.blockSignals(True)
+        self.kill_switch_button.setChecked(active)
+        self.kill_switch_button.setText('已急停' if active else '急停')
+        self.kill_switch_button.blockSignals(False)
+        danger_subtle = _rgba(color("negative"), 0.14)
+        danger_border = _rgba(color("negative"), 0.45)
+        if active:
+            self.kill_switch_button.setIcon(icon('stop', '#FFFFFF'))
+            self.kill_switch_button.setStyleSheet(
+                f'QToolButton {{background:{color("negative")}; color:#FFFFFF; border:1px solid {color("negative")}; border-radius:6px; padding:0 12px; font-weight:700;}}'
+            )
+        else:
+            self.kill_switch_button.setIcon(icon('stop', '@negative'))
+            self.kill_switch_button.setStyleSheet(
+                f'QToolButton {{background:{danger_subtle}; border:1px solid {danger_border}; color:{color("negative")}; border-radius:6px; padding:0 12px; font-weight:600;}}'
+                f'QToolButton:hover {{background:{color("negative")}; color:#FFFFFF; border-color:{color("negative")};}}'
+            )
 
     def toggle_maximized(self):
         if self.owner.isMaximized():
@@ -223,10 +362,10 @@ class DockTitleBar(QWidget):
         super().__init__(dock)
         self.setObjectName('dockTitleBar')
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
-        self.setFixedHeight(28)
+        self.setFixedHeight(32)
         row = QHBoxLayout(self)
         # 固定高度标题栏中的按钮垂直居中，不额外堆叠上下内边距。
-        row.setContentsMargins(SPACING_SM, 0, SPACING_XS, 0)
+        row.setContentsMargins(10, 0, SPACING_XS, 0)
         row.setSpacing(SPACING_XS)
         label = QLabel(dock.windowTitle())
         label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)

@@ -1,192 +1,205 @@
-"""由应用持有的共享后台服务，不依赖任何工作台窗口。"""
-import hashlib
+"""由应用持有的共享后台服务：公开行情走云端优先中转，全部私有账户/下单/历史/AI 执行统一路由至云端服务器。"""
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from copy import deepcopy
+from decimal import Decimal
 import math
+from pathlib import Path
 import sqlite3
 import time
-import uuid
-from threading import Lock
-from copy import deepcopy
-from dataclasses import asdict
-from pathlib import Path
+from typing import Literal, Protocol
 
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal
 
-from coinpilot_ai.market.client import MarketClient
-from coinpilot_ai.market.cache import MarketCache
-from coinpilot_ai.market.jobs import WorkQueue
-from coinpilot_ai.review.ai import PromptLibrary, render_prompt
 from coinpilot_ai.ai.engine import AiChatService
-from coinpilot_ai.ai.legacy import LegacyAiAdapter
 from coinpilot_ai.ai.providers.base import ProviderConfig
 from coinpilot_ai.ai.providers.manager import ProviderManager
 from coinpilot_ai.ai.store import AiChatStore
+from coinpilot_ai.ai.tools.base import AiPermissionMode
 from coinpilot_ai.ai.tools.builtin import build_registry
 from coinpilot_ai.ai.transport import AiStreamTransport
-from coinpilot_ai.trading.alerts import AlertEngine, RuleState, validate_rule
-from coinpilot_ai.market.derivatives import DerivativeMonitor
-from coinpilot_ai.trading.models import instrument_id, number, aligned
-from coinpilot_ai.trading.history import HistorySync
-from coinpilot_ai.review.journal import aggregate, summarize
-from coinpilot_ai.review.manual import ManualLedger
-from coinpilot_ai.integrations.okx import OkxClient
-from coinpilot_ai.trading.paper import PaperBroker
-from coinpilot_ai.core.credentials import CredentialVault
-from coinpilot_ai.core.store import Store, encode
-from coinpilot_ai.trading.service import TradingService
-from coinpilot_ai.integrations.transport import ApiError, JsonTransport
 from coinpilot_ai.charts.state import ChartBook
+from coinpilot_ai.core.credentials import CredentialVault
+from coinpilot_ai.core.store import Store
 from coinpilot_ai.indicators.catalog import IndicatorCatalog
 from coinpilot_ai.indicators.store import IndicatorLibrary
-from coinpilot_ai.market.intervals import BARS
+from coinpilot_ai.integrations.backend import (
+    CloudBackendClient,
+    DEFAULT_BACKEND_URL,
+    PublicMarketApi,
+    normalize_backend_url,
+)
+from coinpilot_ai.integrations.transport import ApiError, JsonTransport
+from coinpilot_ai.market.buffer import CandleBuffer
+from coinpilot_ai.market.cache import MarketCache
 from coinpilot_ai.market.candles import ChartFeed
+from coinpilot_ai.market.client import MarketClient
+from coinpilot_ai.market.derivatives import DerivativeMonitor
+from coinpilot_ai.market.intervals import BARS
+from coinpilot_ai.market.jobs import WorkQueue
+from coinpilot_ai.review.journal import aggregate, summarize
+from coinpilot_ai.trading.models import OrderDraft, account_balance_metrics, instrument_id, number
+from coinpilot_ai.trading.risk_policy import (
+    ExecutionSource,
+    RiskAccountSnapshot,
+    RiskOrderContext,
+    RiskPolicy,
+    evaluate_risk,
+)
 
-DEMO_CHECKS = {"open": "开仓成交", "close": "平仓成交", "cancel": "撤单完成",
-               "protection": "止盈止损已生成", "recovery": "断线后账户与订单恢复"}
+ExecCallback = Callable[[dict[str, object] | None, ApiError | None], None]
+
+
+class VaultProtocol(Protocol):
+    def read(self, key: str, /) -> object: ...
+
+
+class _WritableVault(VaultProtocol, Protocol):
+    def write(self, key: str, value: Mapping[str, object], /) -> None: ...
+    def delete(self, key: str, /) -> None: ...
 
 
 class CockpitService(QObject):
     updated = pyqtSignal(str)
-    event_created = pyqtSignal(str, object)
     message = pyqtSignal(str)
-    ai_finished = pyqtSignal(str, object)
 
     @property
-    def market_cache(self):
-        with self._market_cache_lock:
-            if self._market_cache is None:
-                self._market_cache = MarketCache(self.store.path.with_suffix(".candles-v2.sqlite3"))
+    def market_cache(self) -> MarketCache:
+        if self._market_cache is None:
+            self._market_cache = MarketCache(self.store.path.with_suffix(".candles-v2.sqlite3"))
         return self._market_cache
 
-    def __init__(self, config, data_path, cache_dir, parent=None, *, vault=None, autostart=True):
+    def __init__(
+        self,
+        config: Mapping[str, object],
+        data_path: Path | str,
+        cache_dir: Path | str,
+        parent: QObject | None = None,
+        *,
+        vault: VaultProtocol | None = None,
+        autostart: bool = True,
+    ) -> None:
         super().__init__(parent)
         self.config = dict(config)
-        self.store = Store(data_path)
-        self.manual_ledger = ManualLedger(self.store)
-        # 主图、回放和回测共用持久 K 线缓存；主图内存只保留工作窗口。
-        self._market_cache = None
-        self._market_cache_lock = Lock()
-        self.io = WorkQueue(self)
-        self.compute = WorkQueue(self, workers=2)
+        self.store = Store(Path(data_path))
         self.indicator_catalog = IndicatorCatalog()
         self.indicator_library = IndicatorLibrary(self.store, self.indicator_catalog)
         self.indicator_library.load()
         self.chart_book = ChartBook(self.store, self, catalog=self.indicator_catalog, service=self)
+        self._market_cache: MarketCache | None = None
+        self.io = WorkQueue(self, workers=1)
+        self.compute = WorkQueue(self, workers=2)
+        self.vault: VaultProtocol = vault if vault is not None else CredentialVault(str(data_path))
         self.running = False
-        # 凭据标识保持兼容；品牌更名不应要求用户重新录入现有密钥。
-        namespace = "CryptoWidget/" + hashlib.sha256(str(Path(data_path).resolve()).encode()).hexdigest()[:16]
-        self.vault = vault or CredentialVault(namespace)
-        self.prompts = PromptLibrary(self.store)
-        watchlist = []
+
+        watchlist: list[str] = []
         for i in range(1, 4):
-            try:
-                watchlist.append(instrument_id(config[f"symbol{i}"]))
-            except ValueError:
-                pass
-        self.settings = self.store.get("settings", "workbench", {
-            "environment": "demo", "watchlist": list(dict.fromkeys(watchlist)) or ["BTC-USDT-SWAP"],
-            "notifications_paused": False, "sound": False, "auto_explain": True, "scenes": {}})
-        self.environment = self.settings["environment"]
-        self.selected = self.settings["watchlist"][0] if self.settings["watchlist"] else "BTC-USDT-SWAP"
-        self.bar = "15m"
-        self.chart_pairs = set()
-        self.indicator_pairs = set()
-        self.quotes, self.candles, self.candle_times, self.specs = {}, {}, {}, {}
-        self.positions, self.pending_orders, self.algos = [], [], []
-        self.account, self.balance = {}, {}
-        self.leverages = {}
-        self.account_error = "尚未连接账户"
+            raw = config.get(f"symbol{i}")
+            if isinstance(raw, str) and raw.strip():
+                try:
+                    watchlist.append(instrument_id(raw))
+                except ValueError:
+                    pass
+        self.settings: dict[str, object] = self.store.get(
+            "settings",
+            "workbench",
+            {
+                "environment": "demo",
+                "watchlist": list(dict.fromkeys(watchlist)) or ["BTC-USDT-SWAP"],
+            },
+        )
+        raw_env = self.settings.get("environment")
+        if raw_env not in ("demo", "live"):
+            raw_env = "demo"
+            self.settings["environment"] = "demo"
+        self.environment: Literal["demo", "live"] = "live" if raw_env == "live" else "demo"
+        raw_watch = self.settings.get("watchlist")
+        clean_watch = list(raw_watch) if isinstance(raw_watch, list) and raw_watch else ["BTC-USDT-SWAP"]
+        self.settings["watchlist"] = clean_watch
+        self.selected: str = str(clean_watch[0])
+        self.bar: str = "15m"
+        self.chart_pairs: set[tuple[str, str]] = set()
+        self.indicator_pairs: set[tuple[str, str]] = set()
+        self.quotes: dict[str, dict[str, object]] = {}
+        self.candles: dict[tuple[str, str], CandleBuffer] = {}
+        self.candle_times: dict[tuple[str, str], float] = {}
+        self.specs: dict[str, dict[str, object]] = {}
+        self.positions: list[dict[str, object]] = []
+        self.pending_orders: list[dict[str, object]] = []
+        self.algos: list[dict[str, object]] = []
+        self.account: dict[str, object] = {}
+        self.balance: dict[str, object] = {}
+        self.leverages: dict[tuple[str, str], dict[str, object]] = {}
+        self.account_error = "请先在「设置 → 服务器配置」填写服务地址与 Token"
         self.market_error = "行情连接中"
         self.closed = False
         self.started_at = time.time()
         self.generation = 0
         self.account_busy = False
-        self.had_account_failure = False
-        self.awaiting_recovery = False
         self.last_heartbeat = time.monotonic()
-        self.ai_tasks = {}
-        self.ai_queue = []
-        self.actions_reconciling = set()
-        self.last_history = 0
-        self.last_account = 0
-        self.last_candle_poll = 0
-        self.last_spec_poll = 0
-        self.last_derivative_poll = 0
-        self.last_reconcile = 0
-        self.engine = AlertEngine(catalog=self.indicator_catalog)
+        self.last_account = 0.0
+        self.last_candle_poll = 0.0
+        self.last_spec_poll = 0.0
+        self.last_derivative_poll = 0.0
+        self.last_cloud_quote = 0.0
+        self._cloud_quote_inflight = False
+
         self.transport = JsonTransport(self)
         self.ai_transport = AiStreamTransport(self)
-        self.transport.set_proxy(config)
-        self.ai_transport.set_proxy(config)
+        self.transport.set_proxy(dict(config))
+        self.ai_transport.set_proxy(dict(config))
         self.ai_providers = ProviderManager(self.ai_transport, self.vault)
-        self.ai = LegacyAiAdapter(self.ai_providers)
-        self.market = MarketClient(cache_dir, parent=self, source="okx")
-        self.market.set_proxy(config)
+        self.backend = CloudBackendClient(self.transport)
+        self._configure_backend()
+        self.api = PublicMarketApi(self.transport, self.backend)
+
+        self.market = MarketClient(Path(cache_dir), parent=self, source="okx", cloud_relay=self.backend)
+        self.market.set_proxy(dict(config))
         self.market.price_ready.connect(self._price)
         self.chart_feed = ChartFeed(self)
-        self.engine.indicator_provider = self.chart_feed.rule_indicator
         self.derivatives = DerivativeMonitor(self)
-        self.derivatives.changed.connect(self._evaluate)
-        self._configure_account()
+        self.cloud_indicator_ids: set[str] = set()
+
+        self.scope: str = f"{self.environment}:cloud"
         self.ai_chat: AiChatService | None = None
         self.ai_chat_error = ""
         chat_store: AiChatStore | None = None
         try:
             chat_store = AiChatStore.from_main_path(self.store.path)
-            self.ai_chat = AiChatService(chat_store, self.ai_providers, self.scope, self.chat_provider,
-                                         build_registry(self), self)
+            self.ai_chat = AiChatService(
+                chat_store,
+                self.ai_providers,
+                self.scope,
+                self.chat_provider,
+                build_registry(self),
+                self,
+                permission_mode_provider=lambda: self.ai_permission_mode,
+            )
         except (ValueError, OSError, sqlite3.Error):
             if chat_store is not None:
                 chat_store.close()
             self.ai_chat_error = "聊天数据库无法打开，行情与交易仍可使用；请检查本地聊天数据"
+
         self.timer = QTimer(self)
         self.timer.setInterval(1000)
         self.timer.timeout.connect(self._tick)
         if autostart:
             self.start()
 
-    def _configure_account(self):
-        try:
-            credentials = {} if self.environment == 'paper' else self.vault.read("okx/" + self.environment) or {}
-        except OSError as exc:
-            credentials = {}
-            self.account_error = str(exc)
-        fingerprint = hashlib.sha256(credentials.get("key", "unconfigured").encode()).hexdigest()[:16]
-        self.scope = self.environment + ":" + fingerprint
-        self.api: OkxClient | PaperBroker = OkxClient(self.transport, credentials, self.environment)
-        if self.environment == 'paper':
-            self.scope = PaperBroker.SCOPE
-            self.api = PaperBroker(self.store, self.api, lambda: self.specs, lambda: self.quotes,
-                                   self._paper_changed, fee=self.settings.get("paper_fee", "0.0005"),
-                                   slippage_bps=self.settings.get("paper_slippage_bps", "0"))
-        self.trading = TradingService(self.api, self.store, self.scope, self.validate_order,
-                                      self._local_order_changed, self.trading_allowed)
-        self.history = HistorySync(self.api, self.store, self.scope, self._history_row, self._history_finished)
-        for key, state in self.store.list("rule_state", self.scope):
-            self.engine.states[key] = RuleState(last_fired=state.get("last_fired", 0),
-                                                 last_bar=state.get("last_bar", ""),
-                                                 fired_once=state.get("fired_once", False))
-        if self.environment == 'paper':
-            self.refresh_account()
+    @property
+    def account_connected(self) -> bool:
+        return self.backend.configured
 
     @property
-    def account_connected(self):
-        return self.environment == 'paper' or bool(self.api.credentials)
+    def environment_label(self) -> str:
+        return "实盘" if self.environment == "live" else "模拟盘"
 
     @property
-    def environment_label(self):
-        return {'paper': '本地模拟', 'demo': '模拟环境', 'live': '真实环境'}[self.environment]
+    def needs_background_monitoring(self) -> bool:
+        return self.backend.configured
 
-    def _paper_changed(self):
-        if not self.closed and isinstance(self.api, PaperBroker):
-            self.refresh_account()
-            changes, self.api.order_changes = self.api.order_changes, []
-            for order in changes:
-                self._observe_order(order)
-            self.trading.recover()
-            self.updated.emit('orders')
-            self.updated.emit('history')
-
-    def start(self):
+    def start(self) -> None:
         if self.running or self.closed:
             return
         self.running = True
@@ -195,120 +208,161 @@ class CockpitService(QObject):
         self.timer.start()
         self.refresh_market()
         self._tick()
+        if self.backend.configured:
+            self.sync_risk_from_cloud()
+            self.sync_indicators_from_cloud()
 
-    @property
-    def needs_background_monitoring(self):
-        return self.account_connected or any(rule.get("enabled", True) for _, rule in self.rules())
-
-    def _instruments(self, rows, error):
+    def _instruments(self, rows: list[object] | None, error: ApiError | None) -> None:
         if self.closed:
             return
         if error:
             self.market_error = str(error)
-        else:
-            self.specs = {row["instId"]: row for row in rows if row.get("settleCcy") == "USDT" and row.get("ctType") == "linear"}
+        elif rows:
+            self.specs = {
+                str(row["instId"]): dict(row)
+                for row in rows
+                if isinstance(row, Mapping) and row.get("settleCcy") == "USDT" and row.get("ctType") == "linear"
+            }
         self.updated.emit("market")
 
-    def instruments(self):
-        result = set(self.settings["watchlist"]) | {self.selected}
+    def instruments(self) -> list[str]:
+        raw_watch = self.settings.get("watchlist")
+        result: set[str] = set(raw_watch) if isinstance(raw_watch, list) else set()
+        result.add(self.selected)
+        for i in range(1, 4):
+            raw = self.config.get(f"symbol{i}")
+            if isinstance(raw, str) and raw.strip():
+                try:
+                    result.add(instrument_id(raw))
+                except ValueError:
+                    pass
         result.update(pair[0] for pair in self.chart_pairs)
-        result.update(p["instId"] for p in self.positions if number(p.get("pos") or "0"))
-        result.update(o['instId'] for o in self.pending_orders)
-        result.update(r["instrument"] for _, r in self.rules() if r.get("enabled", True))
+        result.update(str(p["instId"]) for p in self.positions if p.get("instId") and number(p.get("pos") or "0"))
+        result.update(str(o["instId"]) for o in self.pending_orders if o.get("instId"))
         return sorted(result)
 
-    def refresh_market(self):
+    def refresh_market(self) -> None:
+        if self.backend.configured:
+            self.market.refresh_prices([])
+            self._refresh_cloud_quotes()
+            return
         self.market.refresh_prices([inst.replace("-USDT-SWAP", "USDT") for inst in self.instruments()])
 
-    def _price(self, symbol, price, error, source):
-        if self.closed:
+    def _refresh_cloud_quotes(self) -> None:
+        if self.closed or self._cloud_quote_inflight or not self.backend.configured:
+            return
+        self._cloud_quote_inflight = True
+        self.last_cloud_quote = time.time()
+        generation = self.generation
+
+        def done(rows: list[object] | None, error: ApiError | None) -> None:
+            self._cloud_quote_inflight = False
+            if self.closed or generation != self.generation or not self.backend.configured:
+                return
+            if error or not isinstance(rows, list):
+                self.market_error = f"云端行情暂不可用：{error}" if error else "云端行情返回空数据"
+                self.updated.emit("status")
+                return
+            wanted = set(self.instruments())
+            now = time.time()
+            updated_any = False
+            for row in rows:
+                if not isinstance(row, Mapping):
+                    continue
+                inst = row.get("instId")
+                if not isinstance(inst, str) or inst not in wanted:
+                    continue
+                try:
+                    price = float(str(row["last"]))
+                    server_time = int(str(row["ts"])) / 1000
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if price <= 0 or not math.isfinite(price) or not -5 <= now - server_time <= 30:
+                    continue
+                previous = self.quotes.get(inst, {})
+                prev_time = float(str(previous.get("time") or 0))
+                if server_time < prev_time:
+                    continue
+                self.quotes[inst] = {
+                    "instrument": inst,
+                    "price": str(price),
+                    "source": "cloud",
+                    "time": server_time,
+                    "received_at": now,
+                }
+                self.market_error = ""
+                updated_any = True
+            if updated_any:
+                self.updated.emit("price")
+
+        self.api.get("/api/v5/market/tickers", done, {"instType": "SWAP"})
+
+    def _price(self, symbol: str, price: object, error: str, source: str) -> None:
+        if self.closed or self.backend.configured:
             return
         inst = instrument_id(symbol)
         server_time = self.market.exchange_times.get(symbol)
-        if (error or source != "okx" or server_time is None or not math.isfinite(server_time)
-                or not -5 <= time.time() - server_time <= 30):
+        if (
+            error
+            or source != "okx"
+            or server_time is None
+            or not math.isfinite(server_time)
+            or not -5 <= time.time() - server_time <= 30
+        ):
             self.market_error = f"{inst} 行情不可用"
             self.quotes.pop(inst, None)
-            self.engine.invalidate(inst)
         else:
             now = time.time()
             previous = self.quotes.get(inst, {})
-            if server_time < previous.get("time", 0):
+            if server_time < float(str(previous.get("time") or 0)):
                 return
-            self.quotes[inst] = {"instrument": inst, "price": str(price), "source": "okx", "time": server_time, "received_at": now}
-            self.engine.tick(inst, price, server_time)
+            self.quotes[inst] = {
+                "instrument": inst,
+                "price": str(price),
+                "source": "okx",
+                "time": server_time,
+                "received_at": now,
+            }
             self.market_error = ""
-            if isinstance(self.api, PaperBroker):
-                try:
-                    self.api.match(inst)
-                    self.refresh_account()
-                except (ValueError, OSError, sqlite3.Error) as exc:
-                    message = f'本地模拟成交未完成：{exc}'
-                    if self.account_error != message:
-                        self.message.emit(message)
-                    self.account_error = message
-                    self.account['time'] = 0
-                    self.updated.emit('account')
-            self._evaluate(inst)
         self.updated.emit("price")
 
-    def _tick(self):
+    def _tick(self) -> None:
         if self.closed:
             return
         mono, now = time.monotonic(), time.time()
         if mono - self.last_heartbeat > 30:
-            self.engine.invalidate()
             self.quotes.clear()
             self.account["time"] = 0
             self.candle_times.clear()
             self.market_error = "监控存在休眠或暂停缺口，正在重新同步"
             self.chart_feed.reset()
             self.chart_feed.activate()
-            self.last_candle_poll = 0
+            self.last_candle_poll = 0.0
         self.last_heartbeat = mono
         if now - self.last_spec_poll >= (300 if self.specs else 30):
             self.last_spec_poll = now
             self.api.get("/api/v5/public/instruments", self._instruments, {"instType": "SWAP"})
         if now - self.last_derivative_poll >= 60:
             self.last_derivative_poll = now
-            wanted = {self.selected}
-            wanted.update(inst for inst, _ in self.chart_pairs)
-            wanted.update(rule["instrument"] for _, rule in self.rules() if rule.get("enabled", True)
-                          and any(c.get("metric") in ("funding", "oi", "oi_change_pct", "mark", "index", "basis")
-                                  for c in rule.get("conditions", [])))
+            wanted = {self.selected} | {inst for inst, _ in self.chart_pairs}
             self.derivatives.schedule(wanted)
         if now - self.last_account >= 8:
             self.last_account = now
             self.refresh_account()
             self.refresh_market()
-        if now - self.last_candle_poll >= (20 if self.chart_feed.stream_state == "实时" else 5):
+        elif self.backend.configured and now - self.last_cloud_quote >= 3:
+            self._refresh_cloud_quotes()
+        if now - self.last_candle_poll >= (20 if self.chart_feed.stream_state in ("实时", "云端实时") else 5):
             self.last_candle_poll = now
             pairs = {(self.selected, self.bar)} | self.chart_pairs | self.indicator_pairs
-            for _, rule in self.rules():
-                if rule.get("enabled", True):
-                    pairs.update((rule["instrument"], c.get("bar", "15m")) for c in rule.get("conditions", [])
-                                 if c["metric"] in ("volume_ratio", "indicator"))
-                    if rule.get("trigger") == "bar":
-                        pairs.add((rule["instrument"], rule.get("trigger_bar", "1m")))
             for i, (inst, bar) in enumerate(sorted(pairs)):
                 QTimer.singleShot(i * 350, lambda a=inst, b=bar: self.fetch_candles(a, b))
-        if now - self.last_reconcile >= 10 and self.account_connected:
-            self.last_reconcile = now
-            self.trading.recover()
-            self.recover_actions()
-        if self.api.credentials and now - self.last_history >= 60 and not self.history.running:
-            self.last_history = now
-            cursor = self.store.get("state", "history_cursor", now - 30 * 86400, self.scope)
-            self.history.start(cursor - 600, now)
-        for inst in self.instruments():
-            self._evaluate(inst)
-        self._run_auto_ai()
         self.updated.emit("status")
 
-    def fetch_candles(self, inst, bar):
+    def fetch_candles(self, inst: str, bar: str) -> None:
         self.chart_feed.fetch(inst, bar)
 
-    def select(self, inst, bar=None):
+    def select(self, inst: str, bar: str | None = None) -> None:
         self.selected = instrument_id(inst)
         if bar:
             if bar not in BARS:
@@ -320,8 +374,7 @@ class CockpitService(QObject):
         self.fetch_candles(self.selected, self.bar)
         self.updated.emit("selection")
 
-    def set_chart_pairs(self, pairs):
-        from coinpilot_ai.market.intervals import BARS
+    def set_chart_pairs(self, pairs: set[tuple[str, str]]) -> None:
         self.chart_pairs = {(instrument_id(inst), bar) for inst, bar in pairs if bar in BARS}
         if self.running:
             self.chart_feed.activate()
@@ -329,8 +382,7 @@ class CockpitService(QObject):
                 self.fetch_candles(*pair)
             self.refresh_market()
 
-    def set_indicator_pairs(self, pairs):
-        from coinpilot_ai.market.intervals import BARS
+    def set_indicator_pairs(self, pairs: set[tuple[str, str]]) -> None:
         normalized = {(instrument_id(inst), bar) for inst, bar in pairs if bar in BARS}
         if normalized == self.indicator_pairs:
             return
@@ -340,351 +392,736 @@ class CockpitService(QObject):
             for pair in normalized:
                 self.fetch_candles(*pair)
 
-    def save_watchlist(self, values):
+    def save_watchlist(self, values: list[str]) -> None:
         self.settings["watchlist"] = list(dict.fromkeys(instrument_id(v) for v in values if v.strip()))
         self.save_settings()
         self.refresh_market()
 
-    def save_settings(self):
+    def save_settings(self) -> None:
         self.store.put("settings", "workbench", self.settings)
         self.updated.emit("settings")
 
-    def refresh_account(self):
-        if self.closed or self.account_busy or not self.account_connected:
+    def backend_settings(self) -> dict[str, object]:
+        raw = self.settings.get("backend")
+        if isinstance(raw, dict):
+            url = str(raw.get("url") or DEFAULT_BACKEND_URL).strip() or DEFAULT_BACKEND_URL
+            enabled = bool(raw.get("enabled", False))
+            return {"enabled": enabled, "url": url}
+        return {"enabled": False, "url": DEFAULT_BACKEND_URL}
+
+    def _read_backend_token(self) -> str:
+        try:
+            record = self.vault.read("backend/api")
+        except OSError:
+            return ""
+        if isinstance(record, dict):
+            return str(record.get("token") or "").strip()
+        return ""
+
+    def has_backend_token(self) -> bool:
+        return bool(self._read_backend_token())
+
+    def _configure_backend(self) -> None:
+        cfg = self.backend_settings()
+        enabled = bool(cfg["enabled"])
+        try:
+            self.backend.configure(
+                enabled=enabled,
+                base_url=str(cfg["url"]),
+                token=self._read_backend_token() if enabled else "",
+            )
+        except ValueError:
+            self.backend.configure(enabled=False, base_url=DEFAULT_BACKEND_URL, token="")
+
+    def save_backend(self, *, enabled: bool, url: str, token: str = "", clear_token: bool = False) -> None:
+        normalized_url = normalize_backend_url(url)
+        existing = self._read_backend_token()
+        if clear_token:
+            delete_fn = getattr(self.vault, "delete", None)
+            if not callable(delete_fn):
+                raise OSError("当前凭据存储不支持删除操作")
+            delete_fn("backend/api")
+            final_token = ""
+        elif token.strip():
+            write_fn = getattr(self.vault, "write", None)
+            if not callable(write_fn):
+                raise OSError("当前凭据存储不支持写入操作")
+            final_token = token.strip()
+            write_fn("backend/api", {"token": final_token})
+        else:
+            final_token = existing
+        if enabled and not final_token:
+            raise ValueError("启用云端量化后端前请先填写 API Token")
+        self.settings["backend"] = {"enabled": bool(enabled), "url": normalized_url}
+        self.backend.configure(enabled=bool(enabled), base_url=normalized_url, token=final_token)
+        self.save_settings()
+        self.updated.emit("backend")
+        if self.running:
+            self.chart_feed.reset()
+            self.chart_feed.activate()
+            self.last_spec_poll = 0.0
+            self.last_candle_poll = 0.0
+            self.refresh_market()
+            self.refresh_account()
+            if self.backend.configured:
+                self.sync_risk_from_cloud()
+                self.sync_indicators_from_cloud()
+
+    def refresh_account(self) -> None:
+        if self.closed or self.account_busy:
+            return
+        if not self.backend.configured:
+            self.account_error = "请先在「设置 → 服务器配置」填写服务地址与 Token"
+            self.account = {}
+            self.balance = {}
+            self.positions = []
+            self.pending_orders = []
+            self.algos = []
+            self.updated.emit("account")
             return
         self.account_busy = True
         generation = self.generation
-        result, errors = {}, []
-        jobs = [
-            ("config", "/api/v5/account/config", {}),
-            ("balance", "/api/v5/account/balance", {"ccy": "USDT"}),
-            ("positions", "/api/v5/account/positions", {"instType": "SWAP"}),
-            ("orders", "/api/v5/trade/orders-pending", {"instType": "SWAP", "limit": "100"}),
-            ("algos", "/api/v5/trade/orders-algo-pending", {"instType": "SWAP", "ordType": "conditional,oco", "limit": "100"}),
-        ]
-        received_times = []
-        def next_job():
+        env = self.environment
+
+        def done(result: dict[str, object] | None, error: ApiError | None) -> None:
+            self.account_busy = False
             if self.closed or generation != self.generation:
                 return
-            if not jobs:
-                self.account_busy = False
-                if errors:
-                    self.account_error = "；".join(errors)
-                    self.account["time"] = 0
-                    self.had_account_failure = True
-                else:
-                    self.account = dict((result["config"] or [{}])[0], time=min(received_times))
-                    self.balance = (result["balance"] or [{}])[0]
-                    self.positions = [p for p in result["positions"] if p.get("instId", "").endswith("-USDT-SWAP") and number(p.get("pos") or "0")]
-                    self.pending_orders = [o for o in result["orders"] if o.get("instId", "").endswith("-USDT-SWAP")]
-                    self.algos = [o for o in result["algos"] if o.get("instId", "").endswith("-USDT-SWAP")]
-                    self.account_error = ""
-                    for order in self.pending_orders:
-                        self._observe_order(order)
-                    if self.had_account_failure:
-                        self.awaiting_recovery = True
-                        self.trading.recover()
-                        self.had_account_failure = False
-                        self._check_recovery()
-                    if any(a.get("slTriggerPx") and a.get("tpTriggerPx") and a.get("state") == "live" for a in self.algos):
-                        self.mark_demo("protection", {"time": time.time()})
+            if error or result is None:
+                self.account_error = str(error) if error else "获取云端账户快照失败"
+                self.account["time"] = 0
                 self.updated.emit("account")
                 return
-            name, path, params = jobs.pop(0)
-            accumulated = []
-            cursors = set()
-            def received(rows, error):
-                if self.closed or generation != self.generation:
-                    return
-                if error:
-                    errors.append(str(error))
-                elif name in ("config", "balance") and not rows:
-                    errors.append("账户接口返回空数据，不能确认账户状态")
-                else:
-                    accumulated.extend(rows)
-                    if name in ("orders", "algos") and len(rows) == 100:
-                        key = "ordId" if name == "orders" else "algoId"
-                        cursor = rows[-1].get(key)
-                        if cursor and cursor not in cursors:
-                            cursors.add(cursor)
-                            params["after"] = cursor
-                            self.api.get(path, received, params, private=True)
-                            return
-                        errors.append("挂单分页不完整")
-                    result[name] = accumulated
-                    received_times.append(time.time())
-                next_job()
-            self.api.get(path, received, params, private=True)
-        next_job()
+            err_text = str(result.get("error") or "")
+            if err_text:
+                self.account_error = err_text
+                self.account["time"] = 0
+                self.updated.emit("account")
+                return
+            raw_acct = result.get("account")
+            raw_bal = result.get("balance")
+            raw_pos = result.get("positions")
+            raw_orders = result.get("pending_orders")
+            raw_algos = result.get("algos")
+            self.account = dict(raw_acct) if isinstance(raw_acct, Mapping) else {}
+            if "time" not in self.account:
+                snap_time = result.get("time", result.get("ts"))
+                if isinstance(snap_time, (int, float)) and not isinstance(snap_time, bool):
+                    self.account["time"] = float(snap_time)
+            self.balance = dict(raw_bal) if isinstance(raw_bal, Mapping) else {}
+            self._record_local_equity(self.balance)
+            self.positions = [
+                dict(p) for p in raw_pos
+                if isinstance(p, Mapping) and str(p.get("instId", "")).endswith("-USDT-SWAP") and number(p.get("pos") or "0")
+            ] if isinstance(raw_pos, list) else []
+            self.pending_orders = [
+                dict(o) for o in raw_orders
+                if isinstance(o, Mapping) and str(o.get("instId", "")).endswith("-USDT-SWAP")
+            ] if isinstance(raw_orders, list) else []
+            self.algos = [
+                dict(a) for a in raw_algos
+                if isinstance(a, Mapping) and str(a.get("instId", "")).endswith("-USDT-SWAP")
+            ] if isinstance(raw_algos, list) else []
+            self.account_error = ""
+            self.updated.emit("account")
 
-    def change_account(self, environment, credentials=None):
-        if environment not in ("paper", "demo", "live"):
-            raise ValueError("无效的环境")
-        if credentials is not None and environment != 'paper':
-            if not all(credentials.get(k, "").strip() for k in ("key", "secret", "passphrase")):
-                raise ValueError("API Key、Secret 和 Passphrase 都需要填写")
-            self.vault.write("okx/" + environment, credentials)
+        self.backend.execution_account(env, done)
+
+    def _record_local_equity(self, balance: Mapping[str, object]) -> None:
+        total_eq, avail_eq, upl = account_balance_metrics(balance)
+        if total_eq is None:
+            return
+        now_s = time.time()
+        bucket = int(now_s // 60) * 60
+        self.store.put(
+            "account_equity",
+            f"{bucket:013d}",
+            {
+                "time": int(now_s * 1000),
+                "equity": str(total_eq),
+                "avail_eq": str(avail_eq) if avail_eq is not None else "",
+                "upl": str(upl) if upl is not None else "",
+            },
+            self.scope,
+        )
+
+    def local_equity_points(self, env: Literal["demo", "live"] | None = None, *, days: int = 30) -> list[dict[str, object]]:
+        target_scope = f"{env}:cloud" if env is not None else self.scope
+        cutoff_ms = int((time.time() - max(1, days) * 86400) * 1000)
+        rows: list[dict[str, object]] = []
+        for _, row in self.store.list("account_equity", target_scope):
+            try:
+                ts_ms = int(str(row.get("time") or 0))
+                eq = str(row.get("equity") or "")
+                if ts_ms >= cutoff_ms and eq:
+                    rows.append({"time": ts_ms, "equity": eq, "source": "local"})
+            except (ValueError, TypeError):
+                continue
+        rows.sort(key=lambda item: int(str(item["time"])))
+        return rows
+
+    def change_account(self, environment: str) -> None:
+        if environment not in ("demo", "live"):
+            raise ValueError("仅支持 demo（云端模拟盘）与 live（云端实盘）")
+        typed_env: Literal["demo", "live"] = "live" if environment == "live" else "demo"
         if self.ai_chat is not None:
             self.ai_chat.scope_changing()
-        self.ai.cancel_all()
         self.generation += 1
         self.chart_feed.reset()
         self.derivatives.reset()
-        self.last_derivative_poll = 0
+        self.last_derivative_poll = 0.0
         self.candle_times.clear()
-        self.history.cancel()
-        self.trading.close()
         self.transport.cancel_all()
         self.ai_transport.cancel_all()
-        self.ai_queue.clear()
-        self.actions_reconciling.clear()
-        self.environment = self.settings["environment"] = environment
+        self.environment = typed_env
+        self.settings["environment"] = typed_env
+        self.scope = f"{typed_env}:cloud"
         self.positions, self.pending_orders, self.algos = [], [], []
         self.account, self.balance, self.leverages = {}, {}, {}
         self.account_busy = False
-        self.had_account_failure = False
-        self.awaiting_recovery = False
-        self.account_error = "账户重新连接中"
-        self.engine.invalidate()
-        self._configure_account()
+        self.account_error = "正在连接云端账户…" if self.backend.configured else "请先在「设置 → 云端后端」配置服务地址与 Token"
         if self.ai_chat is not None:
             self.ai_chat.set_scope(self.scope)
-        self.last_history = 0
         self.save_settings()
         self.refresh_account()
+        if self.backend.configured:
+            self.sync_risk_from_cloud(typed_env)
         self.updated.emit("environment")
         if self.running:
             self.chart_feed.activate()
             self.fetch_candles(self.selected, self.bar)
 
-    def set_proxy(self, config):
-        if {k: v for k, v in config.items() if k.startswith("proxy_")} == {k: v for k, v in self.config.items() if k.startswith("proxy_")}:
+    def set_proxy(self, config: Mapping[str, object]) -> None:
+        if {k: v for k, v in config.items() if k.startswith("proxy_")} == {
+            k: v for k, v in self.config.items() if k.startswith("proxy_")
+        }:
             return
         self.config = dict(config)
         if self.ai_chat is not None:
             self.ai_chat.cancel()
-        self.ai.cancel_all()
-        self.transport.set_proxy(config)
-        self.ai_transport.set_proxy(config)
-        self.market.set_proxy(config)
+        self.transport.set_proxy(dict(config))
+        self.ai_transport.set_proxy(dict(config))
+        self.market.set_proxy(dict(config))
         self.chart_feed.reset()
         self.derivatives.reset()
-        self.last_derivative_poll = 0
+        self.last_derivative_poll = 0.0
         self.candle_times.clear()
         if self.running:
             self.chart_feed.activate()
-        self.engine.invalidate()
         self.quotes.clear()
         self.account["time"] = 0
         if self.running:
             self.refresh_market()
         self.updated.emit("proxy")
 
-    def rules(self):
-        return self.store.list("rule", self.environment)
+    # ------------------------------------------------------------------
+    # 全局急停、AI 三档权限、可配置风控策略与审计日志
+    # ------------------------------------------------------------------
 
-    def save_rule(self, rule, key=None):
-        rule = validate_rule(rule, catalog=self.indicator_catalog)
-        rule["version"] = 2
-        key = key or uuid.uuid4().hex
-        self.store.put("rule", key, rule, self.environment)
-        self.engine.states.pop(key, None)
-        self.refresh_market()
-        self.updated.emit("rules")
-        return key
+    @property
+    def kill_switch_active(self) -> bool:
+        return bool(self.settings.get("kill_switch_active", False))
 
-    def _evaluate(self, inst):
-        now = time.time()
-        fresh_candles = {key: value for key, value in self.candles.items() if now - self.candle_times.get(key, 0) <= 30}
-        for key, rule in self.rules():
-            if rule["instrument"] != inst:
-                continue
-            try:
-                event = self.engine.evaluate(key, rule, self.quotes.get(inst), self.positions, fresh_candles,
-                                             now, now - self.account.get("time", 0) <= 20, self.derivatives)
-            except (ValueError, KeyError, ArithmeticError):
-                state = self.engine.states.get(key)
-                if state is not None:
-                    state.active = None
-                continue
-            if event:
-                self.store.put("rule_state", key, asdict(self.engine.states[key]), self.scope)
-                self.record_event(event)
-
-    def record_event(self, event):
-        event = dict(event, context=self.context(event.get("instrument")), ai_status="未请求")
-        key = self.store.append("event", event, self.scope)
-        self.event_created.emit(key, event)
-        self.updated.emit("events")
-        if self.settings.get("auto_explain") and self.scene_service("event"):
-            self.ai_queue.append((key, self.scope))
-        return key
-
-    def _observe_order(self, row):
-        key, state = row.get("ordId"), row.get("state", "")
-        if not key:
+    def sync_risk_from_cloud(self, env: str | None = None) -> None:
+        """以云端风控与急停状态为权威源，拉取并刷新本地缓存。"""
+        if self.closed or not self.backend.configured:
             return
-        prior = self.store.get("order_seen", key, None, self.scope)
-        marker = state + ":" + row.get("accFillSz", "")
-        if self.store.get("orders", key, None, self.scope) != row:
-            self.store.put("orders", key, row, self.scope)
-        if prior != marker:
-            self.store.put("order_seen", key, marker, self.scope)
-        if prior == marker or int(row.get("uTime") or "0") / 1000 < self.started_at:
-            return
-        if state not in ("filled", "partially_filled", "canceled", "failed"):
-            return
-        for rule_id, rule in self.rules():
-            if rule.get("enabled", True) and rule["mode"] == "order" and rule["instrument"] == row["instId"] and state in rule["states"]:
-                self.record_event({"name": rule["name"], "rule_id": rule_id, "instrument": row["instId"],
-                                   "time": time.time(), "source": "paper" if self.environment == "paper" else "okx", "priority": "order", "order": row})
-        local_id = row.get("clOrdId")
-        local = self.store.get("local_order", local_id, None, self.scope) if local_id else None
-        if local:
-            local.update(status=state, order_id=key)
-            self.store.put("local_order", local_id, local, self.scope)
-            if state == "filled":
-                self.mark_demo(local["draft"]["action"], {"order_id": key, "time": time.time()})
-            if state == "canceled":
-                self.mark_demo("cancel", {"order_id": key, "time": time.time()})
+        target: Literal["demo", "live"] = "live" if (env or self.environment) == "live" else "demo"
 
-    def _local_order_changed(self, row):
-        if self.environment == 'paper':
-            row['protection'] = row.get('protection', '').replace('交易所已生成，详见止盈止损订单', '本地止盈止损已生效').replace('交易所', '本地模拟')
-            self.store.put('local_order', row['client_id'], row, self.scope)
-        if row["status"] == "failed":
-            marker = "failed:" + row["client_id"]
-            if not self.store.get("order_seen", marker, False, self.scope):
-                self.store.put("order_seen", marker, True, self.scope)
-                self.record_event({"name": "订单提交失败", "instrument": row["draft"]["instrument"],
-                                   "time": time.time(), "source": "paper" if self.environment == "paper" else "okx", "priority": "order", "error": row.get("error")})
-        if row["status"] == "filled":
-            self.mark_demo(row["draft"]["action"], {"order_id": row.get("order_id"), "time": time.time()})
-        if row["status"] == "canceled":
-            self.mark_demo("cancel", {"order_id": row.get("order_id"), "time": time.time()})
-        self._check_recovery()
-        self.updated.emit("orders")
-
-    def _check_recovery(self):
-        if self.awaiting_recovery and time.time() - self.account.get("time", 0) <= 20:
-            unresolved = any(row["status"] in ("submitting", "unknown") for _, row in self.store.list("local_order", self.scope))
-            unresolved = unresolved or any(row["status"] in ("submitting", "unknown") for _, row in self.store.list("action", self.scope))
-            if not unresolved:
-                self.mark_demo("recovery", {"time": time.time(), "account_and_orders_refreshed": True})
-                self.awaiting_recovery = False
-
-    def _history_row(self, kind, row):
-        if kind == "orders":
-            self._observe_order(row)
-
-    def _history_finished(self, coverage):
-        self.updated.emit("history")
-
-    def mark_demo(self, check, evidence):
-        if self.environment == "demo" and check in DEMO_CHECKS:
-            self.store.put("demo_check", check, dict(evidence, scope=self.scope, schema=1))
-
-    def trading_allowed(self):
-        if self.environment in ("demo", "paper"):
-            return True
-        return all(self.store.get("demo_check", key, {}).get("schema") == 1 for key in DEMO_CHECKS)
-
-    def validate_order(self, draft, client_id):
-        self._check_pending_action(draft.instrument)
-        if self.environment == 'paper':
-            self.refresh_account()
-        payload = draft.payload(self.specs.get(draft.instrument, {}), self.account, self.positions,
-                                self.quotes.get(draft.instrument), time.time(), client_id,
-                                paper=self.environment == 'paper')
-        if isinstance(self.api, PaperBroker):
-            self.api.validate(payload)
-        return payload
-
-    def trade_action(self, path, payload, callback):
-        if not self.trading_allowed() or time.time() - self.account.get("time", 0) > 20:
-            raise ValueError("交易未解锁或账户状态过期")
-        if path not in ("/api/v5/trade/order-algo", "/api/v5/trade/cancel-order", "/api/v5/trade/cancel-algos", "/api/v5/account/set-leverage"):
-            raise ValueError("不允许此交易操作")
-        target = payload[0] if isinstance(payload, list) else payload
-        self._check_pending_action(target["instId"])
-        key = self.store.append("action", {"path": path, "payload": payload, "time": time.time(), "status": "submitting"}, self.scope)
-        scope, generation = self.scope, self.generation
-        def done(rows, error):
-            if self.closed or generation != self.generation:
+        def done(result: dict[str, object] | None, error: ApiError | None) -> None:
+            if self.closed or error or not isinstance(result, Mapping):
                 return
-            if not error and not rows:
-                error = ApiError("交易所未返回操作结果，请刷新检查实际状态", uncertain=True)
-            elif not error and any(str(r.get("sCode", "0")) != "0" for r in rows):
-                error = ApiError("交易所未接受操作，请刷新检查实际状态")
-            row = self.store.get("action", key, {}, scope)
-            row.update(status="unknown" if error and error.uncertain else "failed" if error else "accepted", error=str(error) if error else "")
-            self.store.put("action", key, row, scope)
-            self.updated.emit("orders")
-            self.refresh_account()
-            callback(rows, error)
-            if row["status"] == "unknown":
-                self.recover_actions()
-        return self.api.post(path, payload, done)
+            raw_policy = result.get("policy")
+            if not isinstance(raw_policy, Mapping):
+                return
+            try:
+                policy = RiskPolicy.from_mapping(raw_policy)
+            except ValueError:
+                return
+            new_dict = policy.to_dict()
+            prev = self.store.get("risk_policy", target)
+            changed = prev != new_dict
+            if changed:
+                self.store.put("risk_policy", target, new_dict)
+            if target == self.environment:
+                prev_ks = bool(self.settings.get("kill_switch_active", False))
+                prev_reason = str(self.settings.get("kill_switch_reason") or "")
+                if prev_ks != policy.kill_switch or prev_reason != policy.kill_switch_reason:
+                    self.settings["kill_switch_active"] = policy.kill_switch
+                    self.settings["kill_switch_reason"] = policy.kill_switch_reason
+                    self.store.put("settings", "workbench", self.settings)
+                    changed = True
+            if changed:
+                self.updated.emit("environment")
+                self.updated.emit("risk")
 
-    def _check_pending_action(self, inst):
-        for _, row in self.store.list("action", self.scope):
-            payload = row["payload"][0] if isinstance(row["payload"], list) else row["payload"]
-            if payload.get("instId") == inst and row["status"] in ("submitting", "unknown"):
-                raise ValueError("该合约有交易操作结果待确认，请先查询结果，避免重复提交")
+        self.backend.get_execution_risk(target, done)
 
-    def recover_actions(self):
-        if self.closed:
+    def sync_indicators_from_cloud(self) -> None:
+        """从云端同步自定义脚本指标至本地目录（供图表与云端回测共用）。"""
+        if self.closed or not self.backend.configured:
             return
-        for key, row in self.store.list("action", self.scope):
-            if row["status"] not in ("submitting", "unknown") or key in self.actions_reconciling:
-                continue
-            payload = row["payload"][0] if isinstance(row["payload"], list) else row["payload"]
-            path = row["path"]
-            if path.endswith("/order-algo"):
-                endpoint, params = "/api/v5/trade/order-algo", {"algoClOrdId": payload.get("algoClOrdId")}
-            elif path.endswith("/cancel-algos"):
-                endpoint, params = "/api/v5/trade/order-algo", {"algoId": payload.get("algoId")}
-            elif path.endswith("/cancel-order"):
-                endpoint, params = "/api/v5/trade/order", {"instId": payload["instId"], "ordId": payload["ordId"]}
-            elif path.endswith("/set-leverage"):
-                endpoint, params = "/api/v5/account/leverage-info", {"instId": payload["instId"], "mgnMode": payload["mgnMode"]}
-            else:
-                continue
-            self.actions_reconciling.add(key)
-            generation, scope = self.generation, self.scope
-            def done(rows, error, identity=key, original=row, action=path, data=payload, expected_generation=generation, original_scope=scope):
-                self.actions_reconciling.discard(identity)
-                if self.closed or expected_generation != self.generation:
-                    return
-                current = dict(original, status="unknown", error="结果待确认，不会自动重发。")
-                if not error and rows:
-                    verified = action.endswith("/order-algo")
-                    if action.endswith(("/cancel-order", "/cancel-algos")):
-                        verified = rows[0].get("state") in ("canceled", "filled", "effective", "order_failed")
-                    if action.endswith("/set-leverage"):
-                        verified = any(str(r.get("lever")) == str(data["lever"]) and (not data.get("posSide") or r.get("posSide") == data["posSide"]) for r in rows)
-                    if verified:
-                        current.update(status="confirmed", error="", result=rows, verified_at=time.time())
-                self.store.put("action", identity, current, original_scope)
-                self._check_recovery()
+
+        def done(items: list[dict[str, object]] | None, error: ApiError | None) -> None:
+            if self.closed or error or items is None:
+                return
+            synced_ids: set[str] = set()
+            changed = False
+            for row in items:
+                identity = row.get("id")
+                revision = row.get("revision")
+                if (
+                    isinstance(identity, str)
+                    and identity.startswith("custom.")
+                    and isinstance(revision, int)
+                    and not isinstance(revision, bool)
+                    and revision >= 1
+                ):
+                    key = f"{identity}/{revision}"
+                    existing = self.store.get("indicator_definition", key)
+                    if existing != row:
+                        self.store.put("indicator_definition", key, dict(row))
+                        changed = True
+                    synced_ids.add(identity)
+            self.cloud_indicator_ids = synced_ids
+            if changed:
+                self.indicator_library.load()
+                self.updated.emit("indicator_definitions")
+
+        self.backend.list_indicators(done)
+
+    def push_indicator_to_cloud(self, program: object, source: str, language: str) -> None:
+        """本地保存自定义指标后同步推送至云端，支持跨设备及云端回测/实盘执行。"""
+        if self.closed or not self.backend.configured:
+            return
+        definition = getattr(program, "definition", None)
+        identity = getattr(definition, "id", None)
+        revision = getattr(definition, "revision", None)
+        if not isinstance(identity, str) or not identity.startswith("custom.") or not isinstance(revision, int):
+            return
+
+        def done(result: dict[str, object] | None, error: ApiError | None) -> None:
+            if self.closed:
+                return
+            if error or result is None:
+                self.message.emit(f"自定义指标已本地保存，但同步云端失败：{error or '无响应'}")
+                return
+            self.cloud_indicator_ids.add(identity)
+
+        self.backend.save_indicator(
+            {
+                "source": source,
+                "language": language,
+                "identity": identity,
+                "revision_override": revision,
+            },
+            done,
+        )
+
+    def set_kill_switch(self, active: bool, reason: str = "", *, sync_cloud: bool = True) -> None:
+        flag = bool(active)
+        clean_reason = reason.strip()
+        self.settings["kill_switch_active"] = flag
+        self.settings["kill_switch_reason"] = clean_reason if flag else ""
+        self.store.put("settings", "workbench", self.settings)
+        env = self.environment
+        raw_policy = self.store.get("risk_policy", env)
+        policy_data = dict(raw_policy) if isinstance(raw_policy, Mapping) else {}
+        policy_data["kill_switch"] = flag
+        policy_data["kill_switch_reason"] = clean_reason if flag else ""
+        self.store.put("risk_policy", env, policy_data)
+        self.record_audit(
+            "kill_switch",
+            "全局一键急停已激活" if flag else "全局一键急停已解除",
+            clean_reason or ("已阻断新开仓与 AI 自主执行" if flag else "已恢复正常交易与策略权限"),
+            {"active": flag, "environment": env},
+        )
+        self.updated.emit("environment")
+        self.updated.emit("risk")
+        if sync_cloud and self.backend.configured:
+            def _synced(_res: dict[str, object] | None, err: ApiError | None) -> None:
+                if err and not self.closed:
+                    self.message.emit(f"本地急停已生效，但同步云端失败：{err}")
+
+            self.backend.trigger_kill_switch(env, flag, clean_reason, False, _synced)
+
+    @property
+    def ai_permission_mode(self) -> AiPermissionMode:
+        modes = self.settings.get("ai_permission_modes")
+        if isinstance(modes, Mapping):
+            raw = modes.get(self.environment)
+            if raw == "copilot":
+                return "copilot"
+            if raw == "autonomous":
+                return "autonomous"
+        return "plan"
+
+    def set_ai_permission_mode(self, mode: AiPermissionMode) -> None:
+        if mode not in ("plan", "copilot", "autonomous"):
+            raise ValueError(f"不支持的 AI 权限模式：{mode}")
+        raw_modes = self.settings.get("ai_permission_modes")
+        modes: dict[str, str] = dict(raw_modes) if isinstance(raw_modes, Mapping) else {}
+        modes[self.environment] = mode
+        self.settings["ai_permission_modes"] = modes
+        self.store.put("settings", "workbench", self.settings)
+        self.record_audit(
+            "ai_permission_changed",
+            "AI 权限模式已切换",
+            f"环境 {self.environment} → {mode}",
+            {"environment": self.environment, "mode": mode},
+        )
+        self.updated.emit("ai_settings")
+
+    def risk_policy(self, env: str | None = None) -> RiskPolicy:
+        target = env or self.environment
+        raw = self.store.get("risk_policy", target)
+        data = dict(raw) if isinstance(raw, Mapping) else {}
+        if target == self.environment and self.kill_switch_active:
+            data["kill_switch"] = True
+            data["kill_switch_reason"] = str(self.settings.get("kill_switch_reason") or "")
+        return RiskPolicy.from_mapping(data)
+
+    def save_risk_policy(self, raw: Mapping[str, object], env: str | None = None, *, sync_cloud: bool = True) -> RiskPolicy:
+        target: Literal["demo", "live"] = "live" if (env or self.environment) == "live" else "demo"
+        policy = RiskPolicy.from_mapping(raw)
+        self.store.put("risk_policy", target, policy.to_dict())
+        if target == self.environment:
+            self.settings["kill_switch_active"] = policy.kill_switch
+            self.settings["kill_switch_reason"] = policy.kill_switch_reason
+            self.store.put("settings", "workbench", self.settings)
+            self.updated.emit("environment")
+        self.record_audit(
+            "risk_policy_updated",
+            "风控策略已更新",
+            f"环境 {target} · 止损要求={policy.require_stop_loss} · 急停={policy.kill_switch}",
+            {"environment": target, "policy": policy.to_dict()},
+        )
+        self.updated.emit("risk")
+        if sync_cloud and self.backend.configured:
+            def _synced(_res: dict[str, object] | None, err: ApiError | None) -> None:
+                if err and not self.closed:
+                    self.message.emit(f"本地风控已保存，但同步云端失败：{err}")
+
+            self.backend.update_execution_risk(target, policy.to_dict(), _synced)
+        return policy
+
+    def record_audit(
+        self,
+        event_type: str,
+        title: str,
+        message: str,
+        data: Mapping[str, object] | None = None,
+    ) -> str:
+        entry: dict[str, object] = {
+            "time": time.time(),
+            "env": self.environment,
+            "scope": self.scope,
+            "type": event_type,
+            "title": title,
+            "message": message,
+            "data": dict(data) if data is not None else {},
+        }
+        key = self.store.append("exec_audit", entry, self.scope)
+        self.updated.emit("audit")
+        return key
+
+    def audit_logs(self, limit: int = 100) -> list[dict[str, object]]:
+        rows = self.store.list("exec_audit", self.scope)
+        items = [dict(body, id=key) for key, body in rows if isinstance(body, Mapping)]
+        items.sort(key=lambda item: float(str(item.get("time") or 0)), reverse=True)
+        return items[:max(1, limit)]
+
+    def trading_allowed(self) -> bool:
+        return not self.kill_switch_active and self.environment in ("demo", "live")
+
+    # ------------------------------------------------------------------
+    # 云端统一交易执行代理（全部发单均由云端服务器执行，客户端免代理）
+    # ------------------------------------------------------------------
+
+    def check_local_risk(
+        self,
+        draft: OrderDraft,
+        *,
+        source: ExecutionSource,
+        leverage: Decimal | None = None,
+    ) -> None:
+        policy = self.risk_policy()
+        now = time.time()
+        spec = self.specs.get(draft.instrument, {})
+        quote = self.quotes.get(draft.instrument)
+        live_px = number(quote["price"], "行情价", positive=True) if quote and quote.get("price") else Decimal(0)
+        unit = Decimal(1)
+        if spec.get("ctVal"):
+            unit = number(spec["ctVal"], positive=True) * number(spec.get("ctMult") or "1", positive=True)
+        size_val = number(draft.size, "合约张数", positive=True)
+        notional = size_val * unit * live_px if live_px > 0 else Decimal("0.01")
+        equity = number(self.balance["totalEq"], "权益") if self.balance.get("totalEq") not in (None, "") else Decimal(0)
+        daily_pnl = number(self.balance["upl"], "当日盈亏") if self.balance.get("upl") not in (None, "") else Decimal(0)
+        total_notional = Decimal(0)
+        for pos in self.positions:
+            raw_n = pos.get("notionalUsd")
+            if raw_n not in (None, ""):
+                total_notional += abs(number(raw_n, "名义敞口"))
+        quote_age = (now - float(str(quote["time"]))) if quote and quote.get("time") is not None else 999.0
+        acct_age = now - float(str(self.account.get("time") or 0))
+        decision = evaluate_risk(
+            policy,
+            RiskOrderContext(
+                instrument=draft.instrument,
+                is_reduce_only=draft.action == "close",
+                notional_usdt=notional if notional > 0 else Decimal("0.01"),
+                has_stop_loss=bool(draft.stop_loss),
+                leverage=leverage,
+            ),
+            RiskAccountSnapshot(
+                equity_usdt=equity,
+                daily_pnl_usdt=daily_pnl,
+                total_notional_usdt=total_notional,
+                quote_age_seconds=quote_age,
+                account_age_seconds=acct_age,
+            ),
+            source=source,
+        )
+        if not decision.allowed:
+            self.record_audit("risk_rejected", f"下单被本地风控拦截：{draft.instrument}", f"[{decision.code}] {decision.reason}")
+            raise ValueError(f"风控拦截（{decision.code}）：{decision.reason}")
+
+    def submit_order(
+        self,
+        draft: OrderDraft,
+        *,
+        source: ExecutionSource = "manual",
+        reason: str = "",
+        leverage: str | None = None,
+        callback: ExecCallback | None = None,
+    ) -> str | None:
+        if not self.backend.configured:
+            raise ValueError("请先在「设置 → 云端后端」配置服务地址与 Token")
+        if self.kill_switch_active:
+            raise ValueError("全局一键急停已激活，禁止提交订单")
+        lev_val = number(leverage, "杠杆倍数", positive=True) if leverage else None
+        if source != "emergency":
+            self.check_local_risk(draft, source=source, leverage=lev_val)
+        body: dict[str, object] = {
+            "instrument": instrument_id(draft.instrument),
+            "action": draft.action,
+            "direction": draft.direction,
+            "order_type": draft.order_type if draft.order_type in ("market", "limit") else "market",
+            "size": draft.size,
+            "price": draft.price,
+            "margin": draft.margin,
+            "stop_loss": draft.stop_loss,
+            "take_profit": draft.take_profit,
+            "reason": reason or draft.reason,
+            "leverage": leverage,
+            "source": source,
+        }
+        env = self.environment
+
+        def done(result: dict[str, object] | None, error: ApiError | None) -> None:
+            if not error and result is not None:
+                self.record_audit(
+                    "cloud_order_submitted",
+                    f"云端下单：{body['instrument']}",
+                    f"来源={source} · {draft.action}/{draft.direction} {draft.size} 张",
+                    {"env": env, "result": result.get("order")},
+                )
+                self.refresh_account()
                 self.updated.emit("orders")
-            self.api.get(endpoint, done, params, private=True)
+            if callback is not None:
+                callback(result, error)
 
-    def context(self, inst=None):
-        inst = inst or self.selected
+        return self.backend.submit_execution_order(env, body, done)
+
+    def cancel_order(
+        self,
+        inst_id: str,
+        order_id: str,
+        *,
+        source: ExecutionSource = "manual",
+        callback: ExecCallback | None = None,
+    ) -> str | None:
+        if not self.backend.configured:
+            raise ValueError("请先在「设置 → 云端后端」配置服务地址与 Token")
+        if self.kill_switch_active and source != "emergency":
+            raise ValueError("全局一键急停已激活，禁止撤单")
+        env = self.environment
+
+        def done(result: dict[str, object] | None, error: ApiError | None) -> None:
+            if not error:
+                self.refresh_account()
+                self.updated.emit("orders")
+            if callback is not None:
+                callback(result, error)
+
+        return self.backend.cancel_execution_order(env, instrument_id(inst_id), order_id, source, done)
+
+    def set_leverage(
+        self,
+        inst_id: str,
+        leverage: str,
+        margin_mode: Literal["cross", "isolated"] = "cross",
+        *,
+        source: ExecutionSource = "manual",
+        callback: ExecCallback | None = None,
+    ) -> str | None:
+        if not self.backend.configured:
+            raise ValueError("请先在「设置 → 云端后端」配置服务地址与 Token")
+        if self.kill_switch_active:
+            raise ValueError("全局一键急停已激活，禁止调整杠杆")
+        env = self.environment
+
+        def done(result: dict[str, object] | None, error: ApiError | None) -> None:
+            if not error:
+                self.leverages.clear()
+                self.refresh_account()
+            if callback is not None:
+                callback(result, error)
+
+        return self.backend.set_execution_leverage(env, instrument_id(inst_id), leverage, margin_mode, source, done)
+
+    def place_algo_order(
+        self,
+        payload: Mapping[str, object],
+        *,
+        source: ExecutionSource = "manual",
+        callback: ExecCallback | None = None,
+    ) -> str | None:
+        if not self.backend.configured:
+            raise ValueError("请先在「设置 → 云端后端」配置服务地址与 Token")
+        if self.kill_switch_active and source != "emergency":
+            raise ValueError("全局一键急停已激活，禁止设置止盈止损")
+        env = self.environment
+
+        def done(result: dict[str, object] | None, error: ApiError | None) -> None:
+            if not error:
+                self.refresh_account()
+                self.updated.emit("orders")
+            if callback is not None:
+                callback(result, error)
+
+        return self.backend.place_execution_algo(env, payload, source, done)
+
+    def cancel_algo_orders(
+        self,
+        items: list[dict[str, object]],
+        *,
+        source: ExecutionSource = "manual",
+        callback: ExecCallback | None = None,
+    ) -> str | None:
+        if not self.backend.configured:
+            raise ValueError("请先在「设置 → 云端后端」配置服务地址与 Token")
+        if self.kill_switch_active and source != "emergency":
+            raise ValueError("全局一键急停已激活，禁止撤销止盈止损")
+        env = self.environment
+
+        def done(result: dict[str, object] | None, error: ApiError | None) -> None:
+            if not error:
+                self.refresh_account()
+                self.updated.emit("orders")
+            if callback is not None:
+                callback(result, error)
+
+        return self.backend.cancel_execution_algos(env, items, source, done)
+
+    def sync_history(
+        self,
+        begin_ms: int,
+        end_ms: int,
+        callback: ExecCallback | None = None,
+    ) -> str | None:
+        if not self.backend.configured:
+            raise ValueError("请先在「设置 → 云端后端」配置服务地址与 Token")
+        scope = self.scope
+        env = self.environment
+
+        def done(result: dict[str, object] | None, error: ApiError | None) -> None:
+            if not error and result is not None:
+                fills = result.get("fills")
+                orders = result.get("orders")
+                bills = result.get("bills")
+                if isinstance(fills, list):
+                    for row in fills:
+                        if isinstance(row, Mapping):
+                            key = str(row.get("billId") or row.get("tradeId") or row.get("ordId") or "")
+                            if key:
+                                self.store.put("fills", key, dict(row), scope)
+                if isinstance(orders, list):
+                    for row in orders:
+                        if isinstance(row, Mapping) and row.get("ordId"):
+                            self.store.put("orders", str(row["ordId"]), dict(row), scope)
+                if isinstance(bills, list):
+                    for row in bills:
+                        if isinstance(row, Mapping) and row.get("billId"):
+                            self.store.put("bills", str(row["billId"]), dict(row), scope)
+                self.store.put("state", "history_cursor", end_ms / 1000, scope)
+                self.updated.emit("history")
+            if callback is not None:
+                callback(result, error)
+
+        return self.backend.execution_history(env, begin_ms, end_ms, done)
+
+    def execute_copilot_proposal(self, proposal: Mapping[str, object]) -> dict[str, object]:
+        """用户一键批准 Co-pilot 提案后统一路由至云端执行。"""
+        kind = str(proposal.get("proposal_kind") or "order")
+        if self.kill_switch_active:
+            raise ValueError("全局一键急停已激活，禁止执行 Co-pilot 提案")
+        if not self.backend.configured:
+            raise ValueError("请先在「设置 → 云端后端」配置服务地址与 Token")
+        if kind == "order":
+            draft = OrderDraft.from_ai(proposal.get("draft"))
+            if not draft.size:
+                raise ValueError("提案缺少下单张数 size")
+            raw_lev = proposal.get("leverage")
+            lev_str = str(raw_lev).strip() if raw_lev not in (None, "") else None
+            req_id = self.submit_order(
+                draft,
+                source="ai_copilot",
+                reason=draft.reason,
+                leverage=lev_str,
+            )
+            self.record_audit(
+                "copilot_order_executed",
+                f"Co-pilot 提案已发往云端：{draft.instrument}",
+                f"{draft.action} {draft.direction} {draft.size} 张",
+                {"proposal_id": proposal.get("proposal_id", ""), "request_id": req_id},
+            )
+            return {"status": "submitted_to_cloud", "request_id": req_id or ""}
+        if kind == "cancel_order":
+            inst = instrument_id(str(proposal.get("instrument") or ""))
+            ord_id = str(proposal.get("order_id") or "").strip()
+            if not ord_id:
+                raise ValueError("撤单提案缺少 order_id")
+            self.cancel_order(inst, ord_id, source="ai_copilot")
+            self.record_audit("copilot_cancel_executed", f"Co-pilot 提案已发往云端撤单：{inst}", f"ordId={ord_id}")
+            return {"status": "submitted_to_cloud", "order_id": ord_id}
+        if kind == "set_leverage":
+            inst = instrument_id(str(proposal.get("instrument") or ""))
+            lev_val = number(proposal.get("leverage"), "杠杆倍数", positive=True)
+            policy = self.risk_policy()
+            if policy.max_leverage is not None and lev_val > policy.max_leverage:
+                raise ValueError(f"目标杠杆 {lev_val}x 超过风控上限 {policy.max_leverage}x")
+            margin: Literal["cross", "isolated"] = "isolated" if proposal.get("margin") == "isolated" else "cross"
+            self.set_leverage(inst, str(lev_val), margin, source="ai_copilot")
+            self.record_audit("copilot_leverage_executed", f"Co-pilot 提案已发往云端调杠杆：{inst}", f"{margin} {lev_val}x")
+            return {"status": "submitted_to_cloud", "leverage": str(lev_val)}
+        raise ValueError(f"不支持的 Co-pilot 提案类型：{kind}")
+
+    def context(self, inst: str | None = None) -> dict[str, object]:
+        target = inst or self.selected
         fields = ("instId", "posSide", "pos", "availPos", "avgPx", "upl", "uplRatio", "lever", "mgnMode", "liqPx")
-        return {"captured_at": time.time(), "environment": self.environment, "instrument": inst,
-                "market": deepcopy(self.quotes.get(inst, {})), "bar": self.bar,
-                "candles": [list(row) for row in self.candles.get((inst, self.bar), [])[-80:]],
-                "positions": [{key: p.get(key, "") for key in fields} for p in self.positions if p.get("instId") == inst],
-                "account_fresh": time.time() - self.account.get("time", 0) <= 20}
-
-    def scene_service(self, scene):
-        mapping = self.settings.get("scenes", {}).get(scene, {})
-        return self.store.get("ai_service", mapping.get("service", ""))
+        return {
+            "captured_at": time.time(),
+            "environment": self.environment,
+            "instrument": target,
+            "market": deepcopy(self.quotes.get(target, {})),
+            "bar": self.bar,
+            "positions": [{key: p.get(key, "") for key in fields} for p in self.positions if p.get("instId") == target],
+            "account_fresh": time.time() - float(str(self.account.get("time") or 0)) <= 20,
+        }
 
     def chat_provider(self, provider_id: str) -> ProviderConfig | None:
-        key = provider_id or self.settings.get("chat_service", "")
+        key = provider_id or str(self.settings.get("chat_service") or "")
         record = self.store.get("ai_service", key) if key else None
         if not key:
             records = self.store.list("ai_service", limit=1)
@@ -696,117 +1133,66 @@ class CockpitService(QObject):
             raise ValueError("AI 服务记录标识不一致，请重新配置")
         return parsed
 
-    def scene_template(self, scene):
-        mapping = self.settings.get("scenes", {}).get(scene, {})
-        row = self.store.get("template", mapping.get("template", ""))
-        return row if row and row["scenario"] == scene else self.prompts.templates(scene)[0][1]
-
-    def select_review_book(self, book_id: str) -> None:
-        scope = self.manual_ledger.scope(book_id) if book_id else self.scope
-        if self.ai_chat is not None and self.ai_chat.scope != scope:
-            self.ai_chat.set_scope(scope)
-
-    def ask_ai(self, scene, context, template=None, draft=False, event_id=None):
-        config = self.scene_service(scene)
-        if not config:
-            raise ValueError("请先在设置中为该场景选择 AI 服务")
-        manual_book = context.get("manual_book_id") if scene == "review" else None
-        if manual_book and not ProviderConfig.from_record(config).allow_history:
-            raise ValueError("请先为该 AI 服务开启交易历史与复盘读取权限")
-        if manual_book:
-            context = deepcopy(context)
-            for trade in context.get("trades", []):
-                if isinstance(trade, dict) and isinstance(trade.get("record"), dict):
-                    trade["record"].pop("attachments", None)
-        template = deepcopy(template or self.scene_template(scene))
-        prompt = render_prompt(template["body"], context)
-        if len(prompt) > 240000:
-            raise ValueError("所选上下文过大，请缩小交易范围后重试")
-        task = uuid.uuid4().hex
-        scope = self.manual_ledger.scope(manual_book) if manual_book else self.scope
-        record = {"scene": scene, "context": deepcopy(context), "template": template,
-                  "service": {k: config[k] for k in ("name", "protocol", "model")},
-                  "time": time.time(), "draft_requested": draft, "event_id": event_id, "status": "running"}
-        self.ai_tasks[task] = {"request": None, "record": record, "scope": scope}
-        def done(answer, error):
-            if self.closed:
-                return
-            record.update(status="cancelled" if error and error.cancelled else "failed" if error else "complete",
-                          answer=answer or "", error=str(error) if error else "")
-            key = self.store.append("report" if scene == "review" else "analysis", record, scope)
-            if event_id:
-                event = self.store.get("event", event_id, {}, scope)
-                event.update(ai_status=record["status"], analysis=answer or "", ai_error=record["error"], analysis_id=key)
-                self.store.put("event", event_id, event, scope)
-            self.ai_tasks.pop(task, None)
-            self.ai_finished.emit(task, dict(record, id=key, scope=scope))
-            self.updated.emit("reports" if scene == "review" else "events")
-        request = self.ai.ask(config, prompt, done, draft)
-        if task in self.ai_tasks:
-            self.ai_tasks[task]["request"] = request
-        return task
-
-    def cancel_ai(self, task):
-        entry = self.ai_tasks.get(task)
-        if entry and entry["request"]:
-            self.ai.cancel(entry["request"])
-
-    def _run_auto_ai(self):
-        if self.ai_queue and not self.ai_tasks:
-            key, scope = self.ai_queue.pop(0)
-            if scope != self.scope:
-                return
-            event = self.store.get("event", key, {}, scope)
-            try:
-                self.ask_ai("event", dict(event.get("context", {}), events=[{k: v for k, v in event.items() if k != "context"}]), event_id=key)
-            except ValueError as exc:
-                event.update(ai_status="failed", ai_error=str(exc))
-                self.store.put("event", key, event, scope)
-
-    def journal(self):
-        trades, unassigned = aggregate([r for _, r in self.store.list("fills", self.scope)],
-                                       [r for _, r in self.store.list("bills", self.scope)],
-                                       [r for _, r in self.store.list("orders", self.scope)])
-        local = {r.get("order_id"): r for _, r in self.store.list("local_order", self.scope) if r.get("order_id")}
+    def journal(self) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+        trades, unassigned = aggregate(
+            [r for _, r in self.store.list("fills", self.scope)],
+            [r for _, r in self.store.list("bills", self.scope)],
+            [r for _, r in self.store.list("orders", self.scope)],
+        )
         for trade in trades:
-            trade["recorded_context"] = [local[oid] for oid in trade["order_ids"] if oid in local]
             note = self.store.get("journal_note", trade["id"], {}, self.scope)
-            if not note and trade["recorded_context"]:
-                draft = trade["recorded_context"][0].get("draft", {})
-                note = {"reason": draft.get("reason", ""),
-                        "tags": [tag.strip() for tag in draft.get("tags", "").split(",") if tag.strip()]}
             trade["note"] = note
-            if len(trade["recorded_context"]) < len(trade["order_ids"]):
-                trade["gaps"].append("部分交易来自外部或接入前，缺少本软件记录的理由与当时分析")
         return trades, unassigned
 
-    def review_context(self, selected, begin, end):
+    def review_context(self, selected: list[str], begin: float, end: float) -> dict[str, object]:
         all_trades, unassigned = self.journal()
         wanted = set(selected)
-        trades = [row for row in all_trades if row["id"] in wanted] if wanted else [row for row in all_trades if row["start"] <= end * 1000 and (row["end"] or time.time() * 1000) >= begin * 1000]
-        if not trades:
-            raise ValueError("当前选择没有可复盘交易，请同步历史或调整范围")
-        selected_ids = {trade["id"] for trade in trades}
-        unassigned = [cost for cost in unassigned if cost.get("trade") in selected_ids or
-                      any(trade["instrument"] == cost.get("bill", {}).get("instId") and
-                          trade["start"] <= int(cost["bill"]["ts"]) <= (trade["end"] or time.time()*1000)
-                          for trade in trades)]
-        return {"range": {"begin": begin, "end": end}, "selection": "explicit" if wanted else "overlapping_range",
-                "environment": self.environment, "trades": trades, "statistics": summarize(trades),
-                "unassigned_costs": unassigned,
-                "sync_runs": [r for _, r in self.store.list("sync_run", self.scope, limit=5)],
-                "boundary_note": "跨时间范围的交易展示完整已知过程；历史起点之前的仓位可能未知。只对完整已知交易统计胜负。"}
+        def _ts(value: object, default: float = 0.0) -> float:
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                return float(value)
+            if isinstance(value, (str, Decimal)):
+                try:
+                    return float(value)
+                except ValueError:
+                    return default
+            return default
 
-    def close(self):
+        now_ms = time.time() * 1000
+        trades = (
+            [row for row in all_trades if row["id"] in wanted]
+            if wanted
+            else [
+                row
+                for row in all_trades
+                if _ts(row.get("start")) <= end * 1000 and (_ts(row.get("end")) or now_ms) >= begin * 1000
+            ]
+        )
+        if not trades:
+            raise ValueError("当前选择没有可复盘交易，请先从云端同步历史或调整范围")
+        trade_ids = {row["id"] for row in trades}
+        instruments = {row["instrument"] for row in trades}
+        scoped_unassigned = [
+            item
+            for item in unassigned
+            if item.get("trade") in trade_ids
+            or (item.get("trade") is None and item.get("instrument") in instruments)
+        ]
+        return {
+            "range": {"begin": begin, "end": end},
+            "selection": "explicit" if wanted else "overlapping_range",
+            "environment": self.environment,
+            "trades": trades,
+            "statistics": summarize(trades),
+            "unassigned_costs": scoped_unassigned,
+        }
+
+    def close(self) -> None:
         if self.closed:
             return
         self.closed = True
         if self.ai_chat is not None:
             self.ai_chat.close()
-        self.ai.close()
         self.timer.stop()
-        self.history.cancel()
-        self.trading.close()
         self.market.close()
         self.chart_feed.close()
         self.io.close()

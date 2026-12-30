@@ -10,7 +10,6 @@ from PyQt6.QtWidgets import QApplication, QCheckBox, QDialog, QDockWidget, QLabe
 from coinpilot_ai.core.config import DEFAULT_CONFIG
 from coinpilot_ai.charts.panel import ChartPanel
 from coinpilot_ai.application.service import CockpitService
-from coinpilot_ai.review.ai_panel import AiPanel
 from coinpilot_ai.workbench.window import Workbench
 from coinpilot_ai.workbench.ai_chat import AiChatPanel
 from coinpilot_ai.ui.qt import require
@@ -20,6 +19,12 @@ class EmptyVault:
     def read(self, _key):
         return None
 
+    def write(self, _key, _value):
+        pass
+
+    def delete(self, _key):
+        pass
+
 
 @pytest.fixture
 def workspace(app, tmp_path):
@@ -27,7 +32,6 @@ def workspace(app, tmp_path):
                              tmp_path/'icons', vault=EmptyVault(), autostart=False)
     service.refresh_market = lambda: None
     service.fetch_candles = lambda inst, bar: None
-    service.ask_ai = lambda scene, context, template=None, draft=False, event_id=None: pytest.fail('布局操作不应发起 AI 请求')
     window = Workbench(service, lambda: None)
     window.resize(1440, 900)
     window.show()
@@ -45,10 +49,9 @@ def test_single_chart_chat_and_default_geometry(workspace, app):
     window, service = workspace
     docks = window.workspace.docks
     assert len(window.findChildren(ChartPanel)) == 1
-    assert window.findChildren(AiPanel) == [window.review.ai_panel]
     assert window.findChildren(AiChatPanel) == [window.ai_chat]
     assert window.ai_chat.chat is service.ai_chat
-    assert window.pages.count() == 3
+    assert window.pages.count() == 4
     assert docks['ai'].x() < docks['market'].x() < docks['order'].x()
     assert docks['info'].y() > docks['market'].y()
     assert docks['market'].width() > docks['ai'].width()
@@ -58,28 +61,24 @@ def test_single_chart_chat_and_default_geometry(workspace, app):
 
 def test_research_pages_are_lazy_and_preserve_drafts(workspace, app):
     window, service = workspace
-    assert window._replay is None and window._strategy_page is None
+    assert window._strategy_page is None
     market_path = service.store.path.with_suffix(".candles-v2.sqlite3")
     assert not market_path.exists()
-    window.pages.setCurrentIndex(1)
-    assert window._replay is None and window._strategy_page is None
+    window.pages.setCurrentWidget(window.review_tabs)
+    assert window._strategy_page is None
+    assert window.review_tabs.count() == 2
     window.review_tabs.setCurrentIndex(1)
     app.processEvents()
-    replay = window.replay
-    assert not market_path.exists() and replay.isVisible()  # 建页不在 UI 线程打开行情数据库。
-    replay.symbol.setText("ETH-USDT-SWAP")
-    window.review_tabs.setCurrentIndex(2)
-    assert window._strategy_page is not None
-    assert replay.cache is window.strategy_page.cache is service.market_cache
-    replay.shutdown()
-    assert service.market_cache.db.execute("SELECT 1").fetchone() == (1,)
+    strategy = window.strategy_page
+    assert not market_path.exists() and strategy.isVisible()
+    assert strategy.cache is service.market_cache
     window.close()
     window.show()
     window.review_tabs.setCurrentIndex(1)
-    assert window.replay is replay and replay.symbol.text() == "ETH-USDT-SWAP"
+    assert window.strategy_page is strategy
 
 
-@pytest.mark.parametrize("sizes", [(2, 1), (4, 1), (6, 1), (6, 4, 2, 1, 4, 1)])
+@pytest.mark.parametrize("sizes", [(2, 1), (1, 2, 1)])
 def test_chart_layout_switches_fill_available_space(workspace, app, sizes):
     window, _ = workspace
     multi = window.multi_chart
@@ -101,12 +100,12 @@ def test_chart_layout_switches_fill_available_space(workspace, app, sizes):
             assert all(button.isVisible() for button in window.chart.period_buttons.values())
 
 
-def test_six_chart_contexts_and_named_workspace_restore(workspace, app):
+def test_two_chart_contexts_and_named_workspace_restore(workspace, app):
     window, service = workspace
     grid = window.multi_chart
-    grid.layout_choice.setCurrentIndex(grid.layout_choice.findData(6))
+    grid.layout_choice.setCurrentIndex(grid.layout_choice.findData(2))
     app.processEvents()
-    assert len(window.findChildren(ChartPanel)) == 6
+    assert len(window.findChildren(ChartPanel)) == 2
     second = grid.panels[1]
     second.set_local_pair('ETH-USDT-SWAP', '1H')
     indicator = {"id": "pane-ema", "kind": "EMA", "params": {"period": 12},
@@ -127,21 +126,18 @@ def test_six_chart_contexts_and_named_workspace_restore(workspace, app):
     assert second.derivative_scroll.isVisible()
     second.derivative_button.click()
     profiles = window.workspace.profiles
-    window.scanner_panel.filters["rsi_max"].setText("25")
-    profiles.save('六图研究')
+    profiles.save('双图研究')
     grid.layout_choice.setCurrentIndex(grid.layout_choice.findData(1))
-    window.scanner_panel.filters["rsi_max"].setText("70")
     second.indicator_book.save_indicators([])
     service.store.put('chart_pane_view', view_key, {"count": 120})
-    profiles.activate('六图研究')
-    assert grid.panel_count == 6
+    profiles.activate('双图研究')
+    assert grid.panel_count == 2
     assert grid.size().width() == grid.width()
     assert grid.panels[1].pair == ('ETH-USDT-SWAP', '1H')
     from coinpilot_ai.charts.state import normalize_indicators
     assert grid.panels[1].indicator_book.indicators == normalize_indicators([dict(indicator, bar="chart")])
     assert service.store.get("chart_indicators", "pane1")["version"] == 2
     assert service.store.get('chart_pane_view', view_key)['count'] == 42
-    assert window.scanner_panel.filters["rsi_max"].text() == "25"
 
 
 def test_date_jump_syncs_other_chart_and_schedules_its_history(workspace, app, monkeypatch):
@@ -187,20 +183,20 @@ def test_chart_selectors_support_catalog_search_and_independent_pairs(workspace,
     QTest.keyClick(editor, Qt.Key.Key_Return)
     assert second.instrument == 'HYPE-USDT-SWAP'
     assert second.pair in service.chart_pairs and window.chart.pair == original
-    assert picker.currentText() == 'HYPE/USDT'
+    assert picker.currentText() == 'HYPE'
     service.save_watchlist(['SOL-USDT-SWAP', 'BTC-USDT-SWAP'])
     assert picker.itemData(0) == 'SOL-USDT-SWAP'
     grid.sync_options['symbol'].setChecked(True)
-    picker.setEditText('SOLUSDT')
+    picker.setEditText('sol')
     QTest.keyClick(editor, Qt.Key.Key_Return)
     assert second.instrument == window.chart.instrument == 'SOL-USDT-SWAP'
-    assert window.chart.symbol_choice.currentText() == 'SOL/USDT'
+    assert window.chart.symbol_choice.currentText() == 'SOL'
 
 
-def test_compact_interval_text_fits_in_six_chart_layout(workspace, app):
+def test_compact_interval_text_fits_in_two_chart_layout(workspace, app):
     window, _service = workspace
     grid = window.multi_chart
-    grid.layout_choice.setCurrentIndex(grid.layout_choice.findData(6))
+    grid.layout_choice.setCurrentIndex(grid.layout_choice.findData(2))
     app.processEvents()
     for panel in grid.panels:
         combo = panel.compact_bar
@@ -216,12 +212,12 @@ def test_compact_interval_text_fits_in_six_chart_layout(workspace, app):
 
 def test_title_tracks_environment_without_duplicate_branding(workspace, app):
     window, service = workspace
-    assert window.windowTitle() == 'CoinPilot AI · 模拟环境'
+    assert window.windowTitle() == 'CoinPilot AI · 模拟盘'
     assert app.applicationName() == 'CoinPilot AI'
     assert app.applicationDisplayName() == ''
     assert not window.findChildren(QMenuBar)
     assert not window.findChild(QLabel, 'brandMark')
-    for environment, label in (('live', '真实环境'), ('demo', '模拟环境')):
+    for environment, label in (('live', '实盘'), ('demo', '模拟盘')):
         service.change_account(environment)
         assert window.windowTitle() == f'CoinPilot AI · {label}'
         assert label in window.workspace.docks['order'].windowTitle()
@@ -246,13 +242,13 @@ def test_titlebar_navigation_and_view_menu_share_existing_panels(workspace, app)
     assert window.pages.tabBar().isHidden()
     chart = window.chart
     window.trade.size.setText('123')
-    for index in (1, 2, 0):
+    for index in (1, 2, 3, 0):
         bar.navigation[index].click()
         assert window.pages.currentIndex() == index
         assert bar.navigation[index].isChecked()
         assert window.chart is chart and window.trade.size.text() == '123'
     window.open_settings('工作区布局')
-    assert bar.navigation[2].isChecked()
+    assert bar.navigation[3].isChecked()
     action = window.workspace.actions['ai']
     assert action in bar.view_menu.actions()
     action.trigger()
@@ -261,7 +257,7 @@ def test_titlebar_navigation_and_view_menu_share_existing_panels(workspace, app)
     action.trigger()
     assert window.workspace.docks['ai'].isVisible()
     assert bar.caption.text() == window.windowTitle()
-    for button in (*bar.navigation, bar.view_button, bar.close_button):
+    for button in (*bar.navigation, bar.view_button, bar.kill_switch_button, bar.close_button):
         point = button.mapTo(bar, button.rect().center())
         assert not bar.is_drag_region(point)
     assert bar.is_drag_region(bar.caption.mapTo(bar, bar.caption.rect().center()))
@@ -324,7 +320,7 @@ def test_float_hide_reopen_and_pages_preserve_instances_and_draft(workspace, app
     app.processEvents()
     layout.set_visible('ai', False)
     for _ in range(3):
-        window.pages.setCurrentIndex(1)
+        window.pages.setCurrentWidget(window.review_tabs)
         app.processEvents()
         assert all(d.isVisible() == layout.desired[k] for k, d in layout.docks.items())
         window.pages.setCurrentIndex(0)
@@ -370,7 +366,7 @@ def test_floating_windows_survive_main_window_changes(workspace, app, action):
     elif action == 'close':
         window.title_bar.close_button.click()
     else:
-        window.pages.setCurrentIndex(2)
+        window.pages.setCurrentIndex(3)
     app.processEvents()
     for key in ('market', 'order'):
         assert_independent_window(layout.docks[key])
@@ -481,7 +477,7 @@ def test_page_switch_keeps_dock_sizes_and_maximize_is_temporary(workspace, app):
     QTest.qWait(30)
     widths = {k: d.width() for k, d in layout.docks.items()}
     for _ in range(3):
-        window.pages.setCurrentIndex(1)
+        window.pages.setCurrentWidget(window.review_tabs)
         window.pages.setCurrentIndex(0)
         app.processEvents()
     assert all(abs(d.width()-widths[k]) <= 2 for k, d in layout.docks.items()), (widths, {k: d.width() for k, d in layout.docks.items()})
@@ -521,7 +517,7 @@ def test_close_single_panel_actions_and_coalesced_save(workspace, app, monkeypat
     layout.actions['order'].trigger()
     assert layout.docks['order'].isVisible()
     for index, visible in ((0, [False, False]), (1, [True, False]),
-                           (3, [False, True]), (5, [False, False])):
+                           (2, [True, False]), (3, [False, True]), (4, [False, False])):
         window.trade.tabs.setCurrentIndex(index)
         assert [b.isVisible() for b in window.trade.action_buttons] == visible
         assert window.trade.account_actions.isVisible() == any(visible)
@@ -551,8 +547,8 @@ def test_position_menu_targets_clicked_row_without_submitting(
     _menu_positions(window, service)
     trade.position_table.selectRow(0)
     point = trade.position_table.visualItemRect(require(trade.position_table.item(1, 0))).center()
-    monkeypatch.setattr(service.trading, 'submit', lambda *args, **kwargs: pytest.fail('菜单不能直接提交订单'))
-    monkeypatch.setattr(service, 'trade_action', lambda *args, **kwargs: pytest.fail('未确认不能提交保护单'))
+    monkeypatch.setattr(service, 'submit_order', lambda *args, **kwargs: pytest.fail('菜单不能直接提交订单'))
+    monkeypatch.setattr(service, 'place_algo_order', lambda *args, **kwargs: pytest.fail('未确认不能提交保护单'))
 
     def choose(menu: QMenu, pos: QPoint, action: QAction | None = None) -> QAction | None:
         assert [a.text() for a in menu.actions()] == ['载入平仓草稿…', '设置止盈止损…']
@@ -606,7 +602,7 @@ def test_position_menu_rejects_stale_or_empty_target(
     monkeypatch.setattr(QMenu, 'exec', choose)
     trade.position_menu(QPoint(10, -1) if change == 'blank' else point)
     if change == 'account':
-        assert '账户已切换' in trade.operation_feedback.text()
+        assert '环境已切换' in trade.operation_feedback.text()
     elif change == 'removed':
         assert '已更新或移除' in trade.operation_feedback.text()
 

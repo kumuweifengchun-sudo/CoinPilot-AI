@@ -16,6 +16,8 @@ class SeriesChange:
     first: int | None
     last: int | None
     structural: bool
+    changed_first: int | None = None
+    changed_last: int | None = None
 
 @dataclass
 class SeriesData:
@@ -48,6 +50,7 @@ class ChartSeries(QObject):
         self.worker_samples = []
         self.source = CandleBuffer()
         self.job = self.pending = None
+        self._pending_span: tuple[int | None, int | None] = (None, None)
         self.generation = 0
         worker = getattr(getattr(parent, "service", None), "compute", None)
         if worker is None:
@@ -60,6 +63,7 @@ class ChartSeries(QObject):
         if self.job is not None:
             self.worker.cancel(self.job)
         self.job = self.pending = None
+        self._pending_span = (None, None)
 
     def set_periods(self, periods):
         periods = tuple(periods)
@@ -83,11 +87,25 @@ class ChartSeries(QObject):
             else:
                 values[index] = value
 
-    def update(self, rows, start, *, structural=False, dropped=0):
+    @staticmethod
+    def _merge_span(a_first: int | None, a_last: int | None,
+                    b_first: int | None, b_last: int | None) -> tuple[int | None, int | None]:
+        lows = [t for t in (a_first, b_first) if t is not None]
+        highs = [t for t in (a_last, b_last) if t is not None]
+        return (min(lows) if lows else None), (max(highs) if highs else None)
+
+    def update(self, rows, start, *, structural=False, dropped=0,
+               changed_first: int | None = None, changed_last: int | None = None):
         rows = rows if isinstance(rows, CandleBuffer) else CandleBuffer(rows)
         old_source, self.source = self.source, rows
         if self.job is not None and not structural and not dropped and rows is old_source:
             self.pending = start if self.pending is None else min(start, self.pending)
+            if changed_first is None and rows and start < len(rows):
+                changed_first = rows.times[start]
+            if changed_last is None and rows:
+                changed_last = rows.times[-1]
+            self._pending_span = self._merge_span(self._pending_span[0], self._pending_span[1],
+                                                  changed_first, changed_last)
             return
         busy = self.job is not None
         self.cancel()
@@ -103,7 +121,8 @@ class ChartSeries(QObject):
             for i in range(start, len(rows)):
                 self.convert(self.data, rows[i], i, self.pair_interval, self.pair[1])
             self.converted_rows += len(rows)-start
-            self._publish(self.data, start, False, dropped=dropped)
+            self._publish(self.data, start, False, dropped=dropped,
+                          changed_first=changed_first, changed_last=changed_last)
             return
         prefix = 0 if structural or dropped or self.data.periods != self.periods else start
         snapshot = CandleBuffer(rows)
@@ -127,21 +146,28 @@ class ChartSeries(QObject):
             self.converted_rows += len(snapshot)-prefix
             pending = self.pending if self.pending is not None else len(target.rows)
             self.pending = None
+            pending_first, pending_last = self._pending_span
+            self._pending_span = (None, None)
             if len(self.source)-pending > self.INLINE_ROWS:
                 self.update(self.source, 0, structural=True)
                 return
             for i in range(pending, len(self.source)):
                 self.convert(target, self.source[i], i, interval, self.pair[1])
             self.converted_rows += len(self.source)-pending
-            self._publish(target, min(start, pending), structural or bool(dropped))
+            merged_first, merged_last = self._merge_span(changed_first, changed_last, pending_first, pending_last)
+            self._publish(target, min(start, pending), structural or bool(dropped),
+                          changed_first=merged_first, changed_last=merged_last)
         self.job = self.worker.submit(build, done)
 
-    def _publish(self, data, start, structural, *, dropped=0):
+    def _publish(self, data, start, structural, *, dropped=0,
+                 changed_first: int | None = None, changed_last: int | None = None):
         self.data = data
         self.job = self.pending = None
+        self._pending_span = (None, None)
         self.revision += 1
         self.last_start, self.last_structural, self.last_dropped = start, structural, dropped
         self.updates.append((self.revision, start, structural, dropped))
         first = data.times[min(start, len(data.times)-1)] if data.times else None
         self.changed.emit(SeriesChange(self.pair, self.revision, first,
-                                      data.times[-1] if data.times else None, structural))
+                                      data.times[-1] if data.times else None, structural,
+                                      changed_first, changed_last))

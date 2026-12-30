@@ -12,7 +12,7 @@ class MultiChart(QWidget):
     risk_requested = pyqtSignal(str, str, str)
     alert_requested = pyqtSignal(str, str, str)
     order_requested = pyqtSignal(str, str, str, str)
-    SHAPES = {1: (1, 1), 2: (1, 2), 4: (2, 2), 6: (2, 3)}
+    SHAPES = {1: (1, 1), 2: (1, 2)}
 
     def __init__(self, service, primary, parent=None):
         super().__init__(parent)
@@ -61,7 +61,7 @@ class MultiChart(QWidget):
         return self.layout_choice.currentData()
 
     def ensure_panels(self, count):
-        defaults = ("1H", "4H", "5m", "1D", "15m")
+        defaults = ("1H",)
         while len(self.panels) < count:
             index = len(self.panels)-1
             saved = self.saved_pairs[index] if index < len(self.saved_pairs) else None
@@ -69,7 +69,6 @@ class MultiChart(QWidget):
             panel = ChartPanel(self.service, local_pair=pair, local_key=f"pane{index+1}")
             panel.context_changed.connect(lambda *_, p=panel: self.panel_changed(p))
             panel.canvas.risk_requested.connect(self.risk_requested)
-            panel.canvas.price_alert_requested.connect(self.alert_requested)
             panel.canvas.order_requested.connect(self.order_requested)
             panel.canvas.view_changed.connect(lambda p=panel: self.sync_view(p))
             panel.canvas.crosshair_changed.connect(lambda stamp, p=panel: self.sync_crosshair(p, stamp))

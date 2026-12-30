@@ -7,7 +7,8 @@ from ..models import JsonValue, validate_payload, validate_timestamp
 from ..privacy import scrub_value
 from ..transport import RequestHandle
 
-type ToolPermission = Literal["market", "account", "history", "order_draft"]
+type AiPermissionMode = Literal["plan", "copilot", "autonomous"]
+type ToolPermission = Literal["market", "account", "history", "order_draft", "copilot_action", "autonomous_exec"]
 type Freshness = Literal["live", "stale", "historical", "replay", "missing"]
 
 
@@ -18,6 +19,7 @@ class ToolContext:
     captured_at: float
     allow_account: bool = False
     allow_history: bool = False
+    permission_mode: AiPermissionMode = "plan"
 
 
 @dataclass(frozen=True)

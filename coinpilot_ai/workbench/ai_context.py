@@ -57,8 +57,10 @@ class WorkbenchAiContext(QObject):
         quote = None
         if row:
             try:
-                quote = QuoteContext(str(row["price"]), float(row.get("time", 0)), str(row.get("source", "unknown")),
-                                     -5 <= now - float(row.get("time", 0)) <= 30)
+                raw_time = row.get("time", 0)
+                quote_time = float(raw_time) if isinstance(raw_time, (int, float, str)) and not isinstance(raw_time, bool) else 0.0
+                quote = QuoteContext(str(row["price"]), quote_time, str(row.get("source", "unknown")),
+                                     -5 <= now - quote_time <= 30)
             except (ValueError, TypeError, KeyError):
                 pass
         return WorkspaceSnapshot(now, self.service.scope, self.service.environment,

@@ -68,10 +68,31 @@ class JsonTransport(QObject):
         reply.deleteLater()
         if self.closed:
             return
-        # 不把可能回显密钥的响应正文或 URL 放入错误消息。
+        # 不把可能回显密钥的响应正文或 URL 放入错误消息；仅安全提取后端短 JSON detail。
         if network_error or not 200 <= status < 300:
-            callback(None, ApiError(f"请求失败（HTTP {status or '无响应'}），请检查网络、地址与凭据",
-                                    str(status), method != "GET" and (not status or status >= 500)))
+            detail_msg = ""
+            if status and raw and len(raw) <= 4096:
+                try:
+                    parsed_err = json.loads(raw)
+                except (ValueError, UnicodeError):
+                    parsed_err = None
+                if isinstance(parsed_err, dict):
+                    raw_detail = parsed_err.get("detail")
+                    if isinstance(raw_detail, str):
+                        clean_detail = " ".join(raw_detail.split()).strip()
+                        lowered = clean_detail.lower()
+                        if (
+                            clean_detail
+                            and len(clean_detail) <= 240
+                            and not any(tok in lowered for tok in ("bearer ", "ok-access-", "secret", "passphrase", "authorization"))
+                        ):
+                            detail_msg = clean_detail
+            msg = (
+                f"{detail_msg}（HTTP {status}）"
+                if detail_msg
+                else f"请求失败（HTTP {status or '无响应'}），请检查网络、地址与凭据"
+            )
+            callback(None, ApiError(msg, str(status), method != "GET" and (not status or status >= 500)))
             return
         try:
             if len(raw) > 32 * 1024 * 1024:

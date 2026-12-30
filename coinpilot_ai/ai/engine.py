@@ -17,7 +17,7 @@ from .providers.base import (
     ModelMessage, ModelRequest, ProviderCallback, ProviderConfig, ProviderEvent, ToolCall,
 )
 from .store import AiChatStore
-from .tools.base import ToolContext, ToolResult
+from .tools.base import AiPermissionMode, ToolContext, ToolResult
 from .tools.registry import ToolRegistry
 from .transport import RequestHandle
 
@@ -53,6 +53,7 @@ class _Runtime:
     call_ids: set[str] = field(default_factory=set)
     history_before_sequence: int | None = None
     history_conversation: Conversation | None = None
+    permission_mode: AiPermissionMode = "plan"
 
 
 class AiChatService(QObject):
@@ -64,10 +65,12 @@ class AiChatService(QObject):
         self, store: AiChatStore, manager: ModelRunner, scope: str,
         config_provider: Callable[[str], ProviderConfig | None], registry: ToolRegistry,
         parent: QObject | None = None, *, turn_timeout_ms: int = 180000,
+        permission_mode_provider: Callable[[], AiPermissionMode] = lambda: "plan",
     ) -> None:
         super().__init__(parent)
         self.store, self.manager, self.scope = store, manager, scope
         self.config_provider, self.registry = config_provider, registry
+        self.permission_mode_provider = permission_mode_provider
         self.context = ContextBuilder(store)
         self.turn_timeout_ms = turn_timeout_ms
         self.closed = False
@@ -146,7 +149,7 @@ class AiChatService(QObject):
 
     def _tool_context(self, run: _Runtime) -> ToolContext:
         return ToolContext(self.scope, run.snapshot.environment, run.snapshot.captured_at,
-                           run.config.allow_account, run.config.allow_history)
+                           run.config.allow_account, run.config.allow_history, run.permission_mode)
 
     def send(self, text: str, snapshot: WorkspaceSnapshot, preset: Preset = PRESETS[0]) -> Turn:
         return self._start_turn(text, snapshot, preset)
@@ -169,12 +172,13 @@ class AiChatService(QObject):
         self.conversation = self.store.update_conversation(self.conversation.id, scope=self.scope,
                                                          provider_id=config.id, model=config.model,
                                                          title=text.strip()[:40] if self.conversation.title == "新对话" else None)
-        # 发送时捕获工作区，后续图表移动不会改变本轮工具时间或作用域。
+        # 发送时捕获工作区与当前权限模式，后续图表移动或模式切换不会改变本轮边界。
+        mode: AiPermissionMode = self.permission_mode_provider()
         tool_context = ToolContext(self.scope, snapshot.environment, snapshot.captured_at,
-                                   config.allow_account, config.allow_history)
+                                   config.allow_account, config.allow_history, mode)
         tools = self.registry.schemas(tool_context) if config.tools else ()
         request = self.context.build(self.conversation, config, snapshot, text, preset, tools,
-                                     history_before_sequence=history_before_sequence)
+                                     history_before_sequence=history_before_sequence, permission_mode=mode)
         compact = self.context.compaction(self.conversation, config, request,
                                           history_before_sequence=history_before_sequence)
         if compact is None:
@@ -185,7 +189,7 @@ class AiChatService(QObject):
         checkpoint.setInterval(500)
         run = _Runtime(turn, config, snapshot, preset, request, timeout, checkpoint,
                        deadline=time.monotonic() + self.turn_timeout_ms / 1000, compaction=compact,
-                       history_before_sequence=history_before_sequence)
+                       history_before_sequence=history_before_sequence, permission_mode=mode)
         self._active = run
         timeout.timeout.connect(lambda: self._guard_storage(lambda: self._fail(run, "本轮 AI 请求超时")))
         checkpoint.timeout.connect(lambda: self._guard_storage(lambda: self._checkpoint(run)))
@@ -329,7 +333,8 @@ class AiChatService(QObject):
                 run.history_conversation = self.conversation
             user_item = self.store.list_items(run.turn.id, scope=self.scope, limit=1)[0]
             run.request = self.context.build(run.history_conversation or self.conversation, run.config, run.snapshot, user_item.text, run.preset, run.request.tools,
-                                             history_before_sequence=run.history_before_sequence)
+                                             history_before_sequence=run.history_before_sequence,
+                                             permission_mode=run.permission_mode)
             run.request = replace(run.request, messages=(*run.request.messages, *run.continuation))
             self.context.ensure_budget(run.request, run.config)
         except (ValueError, TypeError):
@@ -385,7 +390,7 @@ class AiChatService(QObject):
             "call_id": call.id, "name": call.name, "result": data,
         })
         self._emit(run, "item.completed", item.id, {"kind": item.kind, "result": data})
-        if call.name == "create_order_draft" and result.ok:
+        if call.name in ("create_order_draft", "propose_order", "propose_trade_action") and result.ok:
             draft = self.store.append_item(run.turn.id, scope=self.scope, kind="order_draft", payload=result.data)
             self._emit(run, "order_draft.created", draft.id, result.data)
         if call.name in ("create_indicator_draft", "apply_indicator_to_chart") and result.ok:

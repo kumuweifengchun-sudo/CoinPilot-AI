@@ -67,15 +67,15 @@ class ToolRegistry(QObject):
     def register(self, definition: ToolDefinition) -> None:
         if definition.name in self._definitions:
             raise ValueError("重复的工具名称")
-        if definition.name in ("submit_order", "cancel_order", "close_position", "set_leverage"):
-            raise ValueError("AI 不允许注册实际交易工具")
         validate_payload(definition.input_schema)
         self._definitions[definition.name] = definition
 
     @staticmethod
     def _allowed(definition: ToolDefinition, context: ToolContext) -> bool:
-        if context.environment == "manual" and definition.name not in ("get_trade_history", "get_trade_review"):
-            return False
+        if definition.permission == "copilot_action":
+            return context.environment in ("demo", "live") and context.permission_mode in ("copilot", "autonomous")
+        if definition.permission == "autonomous_exec":
+            return context.environment in ("demo", "live") and context.permission_mode == "autonomous"
         return (definition.permission not in ("account", "history")
                 or definition.permission == "account" and context.allow_account
                 or definition.permission == "history" and context.allow_history)
@@ -129,6 +129,8 @@ class ToolRegistry(QObject):
             if definition is None:
                 raise ValueError("AI 请求了不存在的工具")
             if not self._allowed(definition, context):
+                if definition.permission in ("copilot_action", "autonomous_exec"):
+                    raise ValueError(f"当前 AI 权限模式（{context.permission_mode}）不允许执行该交易工具")
                 raise ValueError("未授权读取该类数据，请在设置中明确开启")
             arguments = validate_arguments(call.arguments, definition.input_schema)
         except ValueError as error:

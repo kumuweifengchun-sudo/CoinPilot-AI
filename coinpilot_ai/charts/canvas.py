@@ -18,7 +18,6 @@ from coinpilot_ai.market.lod import MAX_VIEW_BARS
 from coinpilot_ai.market.buffer import CandleBuffer, ValueView
 from coinpilot_ai.charts.state import Drawing, ChartBook, IndicatorSetting, default_emas, drawing, ema_values, name_drawings
 from coinpilot_ai.charts.position import POSITION_TOOLS, position_metrics, position_price
-from coinpilot_ai.charts.pattern import capture_pattern, projected_prices
 from .render import ChartRenderer, MarketLayerKey, ObjectLayerKey
 from .regions import enclosed_region
 from coinpilot_ai.market.indicators import IndicatorResult, calculate
@@ -28,7 +27,7 @@ from coinpilot_ai.ui.theme import events
 class PanDrag(TypedDict):
     mode: Literal["pan"]
     pos: QPointF
-    left: float
+    left_time: float
     low: float
     high: float
 
@@ -43,7 +42,7 @@ class PriceDrag(TypedDict):
 class TimeDrag(TypedDict):
     mode: Literal["time"]
     pos: QPointF
-    left: float
+    left_time: float
     count: float
 
 
@@ -60,11 +59,7 @@ class ObjectDrag(TypedDict):
     handle: int | None
 
 
-class PatternDrag(TypedDict):
-    mode: Literal["pattern_select"]
-
-
-DragState = PanDrag | PriceDrag | TimeDrag | VolumeDrag | ObjectDrag | PatternDrag
+DragState = PanDrag | PriceDrag | TimeDrag | VolumeDrag | ObjectDrag
 
 
 class CandleChart(ChartRenderer, QWidget):
@@ -76,7 +71,6 @@ class CandleChart(ChartRenderer, QWidget):
     magnet_changed = pyqtSignal(bool)
     selection_changed = pyqtSignal()
     crosshair_changed = pyqtSignal(object)
-    price_alert_requested = pyqtSignal(str, str, str)
     order_requested = pyqtSignal(str, str, str, str)
     risk_requested = pyqtSignal(str, str, str)
     SNAP_RADIUS = 14.  # Qt 逻辑像素；所有缩放和 DPI 下具有相同的操作距离。
@@ -98,7 +92,6 @@ class CandleChart(ChartRenderer, QWidget):
         self.preview: Drawing | None = None
         self.pointer: QPointF | None = None
         self.drag: DragState | None = None
-        self.pattern_selection = None
         self.pending_draw = None
         self.position_stage = 0
         self.draw_click_timer = QTimer(self)
@@ -163,7 +156,6 @@ class CandleChart(ChartRenderer, QWidget):
         self._series_revision = -1
         self._plot_revision += 1
         self.pointer = self.drag = self.preview = None
-        self.pattern_selection = None
         self.position_stage = 0
         self.snap_target = None
         self.selected_id = self._history_latch = None
@@ -263,15 +255,44 @@ class CandleChart(ChartRenderer, QWidget):
         self.ema_cache = [ema_values(closes, e["period"]) for e in self.emas]
         self._plot_revision += 1
 
-    def bind_series(self, series, change=None):
+    def _visible_ema_unchanged(self, new_times, new_emas) -> bool:
+        if self.left_time is None or not self.times or not new_times or len(self.ema_cache) != len(new_emas):
+            return False
+        start, end = self.visible()
+        if start >= end:
+            return True
+        tol = max(1e-12, abs(self.high - self.low) * 1e-6)
+        for setting, old_values, new_values in zip(self.emas, self.ema_cache, new_emas):
+            if not setting["visible"]:
+                continue
+            for i in range(start, end):
+                stamp = self.times[i]
+                j = bisect_left(new_times, stamp)
+                if j >= len(new_times) or new_times[j] != stamp:
+                    return False
+                if abs(old_values[i] - new_values[j]) > tol:
+                    return False
+        return True
+
+    def bind_series(self, series, change=None) -> bool:
         """生产图表使用共享数值；版本而非原始列表身份决定是否刷新。"""
         if self._series is series and self._series_revision == series.revision:
-            return
+            return False
         different = self._series is not series
         data = series.data
-        if different or change is None or change.structural or self.left_time is None or (
-                change.first is not None and change.first <= self.left_time+(self.count+1)*self.interval
-                and change.last >= self.left_time-self.interval):
+        plot_affected = True
+        if not different and change is not None and self.left_time is not None:
+            vis_left = self.left_time - self.interval
+            vis_right = self.left_time + (self.count + 1) * self.interval
+            c_first = change.changed_first
+            c_last = change.changed_last
+            if not change.structural:
+                plot_affected = (change.first is not None and change.first <= vis_right and change.last >= vis_left)
+            elif c_first is not None and c_last is not None and c_last < vis_left:
+                plot_affected = not self._visible_ema_unchanged(data.times, data.emas)
+            elif c_first is not None and c_last is not None and c_first > vis_right:
+                plot_affected = False
+        if plot_affected:
             self._plot_revision += 1
         self._series, self._series_revision = series, series.revision
         self.rows, self.values, self.times, self.ema_cache = data.rows, data.values, data.times, data.emas
@@ -279,9 +300,14 @@ class CandleChart(ChartRenderer, QWidget):
         if self.book and tuple(e["period"] for e in self.book.emas) == data.periods:
             self.emas = deepcopy(self.book.emas)
         if self.times and (self.follow or self.left_time is None):
-            self.left_time = self.times[-1]-(self.count-5)*self.interval
+            new_left = self.times[-1]-(self.count-5)*self.interval
+            if new_left != self.left_time:
+                self.left_time = new_left
+                plot_affected = True
         self.refresh_drawing_pointer()
-        self.update()
+        if plot_affected or self.pointer is None:
+            self.update()
+        return plot_affected
 
     def calculate_indicators(self) -> None:
         self.indicator_results = []
@@ -291,14 +317,12 @@ class CandleChart(ChartRenderer, QWidget):
                     try:
                         source_bar = setting.get("bar", "chart")
                         rendered_bar = self._series.pair[1] if self._series else self.bar
-                        if self.environment == "replay" and source_bar not in ("chart", rendered_bar):
-                            continue
                         if source_bar not in ("chart", rendered_bar) and self.service:
                             source = self.service.chart_feed.get_series((self.instrument, source_bar))
-                            result = self.service.chart_feed.indicator(source, setting)
+                            result = self.service.chart_feed.indicator(source, setting, allow_stale=True)
                             result = self.align_indicator(result, source_bar)
                         else:
-                            result = (self.service.chart_feed.indicator(self._series, setting)
+                            result = (self.service.chart_feed.indicator(self._series, setting, allow_stale=True)
                                       if self.service and self._series is not None
                                       and self._series_revision == self._series.revision
                                       else calculate(self.rows, setting, bar=self.bar,
@@ -438,11 +462,6 @@ class CandleChart(ChartRenderer, QWidget):
     def refresh_drawing_pointer(self, modifiers=None):
         if self.pointer is None:
             return
-        if self.tool == "price_pattern":
-            if self.preview is not None:
-                self.preview["anchors"][0] = self.pattern_anchor(self.pointer)
-                self.request_frame()
-            return
         if modifiers is None:
             from PyQt6.QtWidgets import QApplication
             modifiers = QApplication.keyboardModifiers()
@@ -486,6 +505,8 @@ class CandleChart(ChartRenderer, QWidget):
 
     def latest(self):
         self.follow = True
+        self.auto_scale = True
+        self._fit_key = None
         if self.times:
             self.left_time = self.times[-1] - (self.count-5)*self.interval
         self.change_view()
@@ -513,7 +534,6 @@ class CandleChart(ChartRenderer, QWidget):
     def set_tool(self, tool):
         self.cancel_pending_draw()
         self.tool, self.preview, self.drag = tool, None, None
-        self.pattern_selection = None
         self.position_stage = 0
         self.snap_target = None
         self.setCursor(Qt.CursorShape.ArrowCursor if tool == "cursor" else Qt.CursorShape.CrossCursor)
@@ -561,49 +581,6 @@ class CandleChart(ChartRenderer, QWidget):
                 return identity, None
         return None, None
 
-    def pattern_index(self, position):
-        """取鼠标附近的真实 K 线，避免在历史空白处截取走势。"""
-        if not self.times:
-            return None
-        stamp = self.anchor(position)[0]
-        index = bisect_left(self.times, stamp)
-        candidates = range(max(0, index-1), min(len(self.times), index+1))
-        nearest = min(candidates, key=lambda i: abs(self.times[i]-stamp), default=None)
-        if nearest is None:
-            return None
-        step = self.plot_rects()[0].width()/self.count
-        return nearest if abs(self.time_x(self.times[nearest])-position.x()) <= max(6, step*.55) else None
-
-    def pattern_anchor(self, position):
-        stamp, price = self.anchor(position)
-        return [int(self.time_at(round(self.index_at(stamp)))), price]
-
-    def finish_pattern_selection(self, position):
-        selection = self.pattern_selection
-        self.pattern_selection = None
-        self.drag = None
-        if selection is None:
-            return
-        first_stamp, last_stamp = sorted(selection)
-        first, last = bisect_left(self.times, first_stamp), bisect_left(self.times, last_stamp)
-        if first >= len(self.times) or last >= len(self.times) or (
-                self.times[first] != first_stamp or self.times[last] != last_stamp):
-            QToolTip.showText(self.mapToGlobal(position.toPoint()), "源区间行情已变化，请重新框选", self, QRect(), 2500)
-            self.update()
-            return
-        try:
-            source_start, source_end, closes = capture_pattern(self.rows[first:last+1], self.render_interval, bar=self.render_bar)
-        except (ValueError, TypeError, IndexError) as exc:
-            QToolTip.showText(self.mapToGlobal(position.toPoint()), str(exc), self, QRect(), 2500)
-            self.update()
-            return
-        obj = drawing("price_pattern", [self.pattern_anchor(position)])
-        obj.update(closes=closes, interval=self.render_interval, source_start=source_start,
-                   source_end=source_end, bars=[self.bar], opacity=75, color="#d58cff", width=2.5)
-        self.preview = obj
-        QToolTip.showText(self.mapToGlobal(position.toPoint()), "移动到目标日期，单击放置走势", self, QRect(), 2500)
-        self.update()
-
     def mousePressEvent(self, a0):
         event = require(a0)
         self.setFocus()
@@ -617,31 +594,14 @@ class CandleChart(ChartRenderer, QWidget):
             if pos.y() >= 24:
                 self.settings_requested.emit()
             return
-        if self.tool == "price_pattern" and main.contains(pos):
-            if self.preview is not None:
-                anchor = self.pattern_anchor(pos)
-                try:
-                    projected_prices(self.preview.get("closes", []), anchor[1])
-                except ValueError as exc:
-                    QToolTip.showText(self.mapToGlobal(pos.toPoint()), str(exc), self, QRect(), 2500)
-                    return
-                obj = self.preview
-                obj["anchors"][0] = anchor
-                self.finish_drawing(obj)
-            else:
-                index = self.pattern_index(pos)
-                if index is not None:
-                    self.pattern_selection = (self.times[index], self.times[index])
-                    self.drag = {"mode": "pattern_select"}
-                    self.update()
-            return
         if main.bottom() <= pos.y() <= volume.top():
             self.drag = {"mode": "volume", "pos": pos, "ratio": self.volume_ratio}
         elif pos.x() > main.right() and 55 <= pos.y() <= main.bottom():
             self.drag = {"mode": "price", "pos": pos, "low": self.low, "high": self.high}
             self.auto_scale = False
         elif pos.y() >= volume.bottom():
-            self.drag = {"mode": "time", "pos": pos, "count": self.count, "left": self.left_index()}
+            left_time = self.left_time if self.left_time is not None else self.times[0]
+            self.drag = {"mode": "time", "pos": pos, "count": self.count, "left_time": left_time}
         elif main.contains(pos) or volume.contains(pos):
             if self.tool != "cursor" and main.contains(pos):
                 if self.hit_test(pos)[0]:
@@ -660,7 +620,8 @@ class CandleChart(ChartRenderer, QWidget):
                     if not obj["locked"]:
                         self.drag = {"mode": "object", "pos": pos, "handle": handle, "before": deepcopy(obj)}
                 else:
-                    self.drag = {"mode": "pan", "pos": pos, "left": self.left_index(), "low": self.low, "high": self.high}
+                    left_time = self.left_time if self.left_time is not None else self.times[0]
+                    self.drag = {"mode": "pan", "pos": pos, "left_time": left_time, "low": self.low, "high": self.high}
         self.update()
 
     def cancel_pending_draw(self):
@@ -729,25 +690,13 @@ class CandleChart(ChartRenderer, QWidget):
         else:
             self.crosshair_changed.emit(None)
         self.snap_target = None
-        if self.tool == "price_pattern":
-            if self.drag and self.drag["mode"] == "pattern_select":
-                assert self.pattern_selection is not None
-                index = self.pattern_index(pos)
-                if index is not None:
-                    self.pattern_selection = (self.pattern_selection[0], self.times[index])
-                self.request_frame()
-                return
-            if self.preview is not None and not self.drag:
-                self.preview["anchors"][0] = self.pattern_anchor(pos)
-                self.request_frame()
-                return
         if self.tool != "cursor" and not self.drag:
             self.refresh_drawing_pointer(event.modifiers())
-        if self.drag and self.drag["mode"] != "pattern_select":
+        if self.drag:
             d = self.drag
             dx, dy = pos.x()-d["pos"].x(), pos.y()-d["pos"].y()
             if d["mode"] == "pan":
-                self.left_time = self.time_at(d["left"]-dx/main.width()*self.count)
+                self.left_time = d["left_time"] - dx / main.width() * self.count * self.interval
                 self.follow = False
                 if abs(dy) > 3 or not self.auto_scale:
                     self.auto_scale = False
@@ -759,17 +708,14 @@ class CandleChart(ChartRenderer, QWidget):
                 self.low, self.high = center-span/2, center+span/2
             elif d["mode"] == "time":
                 self.count = max(15., min(MAX_VIEW_BARS, d["count"]*math.exp(max(-6, min(6, -dx/250)))))
-                self.left_time = self.time_at(d["left"]+d["count"]-self.count)
+                self.left_time = d["left_time"] + (d["count"] - self.count) * self.interval
                 self.follow = False
             elif d["mode"] == "volume":
                 self.volume_ratio = max(.1, min(.45, d["ratio"]-dy/max(75, self.height()-87)))
             elif d["mode"] == "object":
                 obj = self.selected()
                 if obj:
-                    if obj['tool'] == "price_pattern":
-                        position = self.point(d["before"]["anchors"][0])+QPointF(dx, dy)
-                        obj["anchors"][0] = self.pattern_anchor(position)
-                    elif obj['tool'] in POSITION_TOOLS and d['handle'] is not None:
+                    if obj['tool'] in POSITION_TOOLS and d['handle'] is not None:
                         if d['handle'] == 3:
                             stamp = max(obj['anchors'][0][0]+self.interval,
                                         self.anchor(self.point(d['before']['anchors'][1])+QPointF(dx, 0))[0])
@@ -791,10 +737,6 @@ class CandleChart(ChartRenderer, QWidget):
 
     def mouseReleaseEvent(self, a0):
         event = require(a0)
-        if self.drag and self.drag["mode"] == "pattern_select" and event.button() == Qt.MouseButton.LeftButton:
-            self.mouseMoveEvent(event)
-            self.finish_pattern_selection(event.position())
-            return
         if self.drag and event.button() == Qt.MouseButton.LeftButton:
             self.mouseMoveEvent(event)
             drag = self.drag
@@ -807,11 +749,6 @@ class CandleChart(ChartRenderer, QWidget):
                         for anchor in obj['anchors']:
                             anchor[1] = float(position_price(anchor[1], spec.get('tickSz')))
                         position_metrics(obj)
-                    except ValueError:
-                        obj.update(deepcopy(drag['before']))
-                elif obj and obj['tool'] == "price_pattern":
-                    try:
-                        projected_prices(obj.get("closes", []), obj["anchors"][0][1])
                     except ValueError:
                         obj.update(deepcopy(drag['before']))
             self.drag = None
@@ -853,7 +790,7 @@ class CandleChart(ChartRenderer, QWidget):
         if not value.is_finite() or value <= 0:
             return None
         spec = self.service.specs.get(self.instrument, {}) if self.service else {}
-        tick = Decimal(spec.get('tickSz') or '0.00000001')
+        tick = Decimal(str(spec.get('tickSz') or '0.00000001'))
         value = (value/tick).to_integral_value(rounding=ROUND_HALF_UP)*tick
         return format(value, 'f') if value > 0 else None
 
@@ -905,7 +842,6 @@ class CandleChart(ChartRenderer, QWidget):
             environment, instrument = self.environment, self.instrument
             menu.addAction('复制价格', lambda: self.copy_price(price, position))
             if self.service:
-                menu.addAction('提醒…', lambda: self.price_alert_requested.emit(environment, instrument, price))
                 menu.addAction('多／空仓位测算…', lambda: self.risk_requested.emit(environment, instrument, price))
                 orders = require(menu.addMenu('快捷下单'))
                 for direction, label in (('long', '限价开多…'), ('short', '限价开空…')):

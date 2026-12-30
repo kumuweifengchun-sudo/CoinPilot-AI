@@ -11,3 +11,6 @@ artifacts/
 *.fault.log
 Inter-4.1/
 Inter-4.1.zip
+.env
+deploy/.env
+deploy/data/

@@ -17,7 +17,6 @@ from coinpilot_ai.market.lod import pixel_buckets
 from coinpilot_ai.market.buffer import ValueView
 from coinpilot_ai.ui.theme import color
 from .position import POSITION_TOOLS, position_metrics
-from .pattern import projected_prices
 from .plots import draw_plot
 from .state import Drawing, legacy_ema_is_represented
 from coinpilot_ai.indicators.catalog import BUILTIN_CATALOG
@@ -31,59 +30,6 @@ type ObjectLayerKey = tuple[LayerKey, str | None, str, tuple[float | None, bool]
 
 class ChartRenderer:
     """CandleChart 的绘制混入，使用画布提供的几何和状态。"""
-
-    def draw_pattern_selection(self, p, main):
-        self = cast("CandleChart", self)
-        selection = self.pattern_selection
-        if selection is None or not self.times:
-            return
-        first, last = sorted(selection)
-        step = main.width()/self.count
-        left = self.time_x(first)-step*.5
-        right = self.time_x(last)+step*.5
-        shade = QColor(color("focus"))
-        shade.setAlpha(45)
-        p.save()
-        p.setClipRect(main)
-        p.fillRect(QRectF(left, main.top(), right-left, main.height()), shade)
-        p.setPen(QPen(QColor(color("focus")), 1, Qt.PenStyle.DashLine))
-        p.drawLine(QPointF(left, main.top()), QPointF(left, main.bottom()))
-        p.drawLine(QPointF(right, main.top()), QPointF(right, main.bottom()))
-        p.restore()
-
-    def draw_pattern_object(self, p, obj, main):
-        self = cast("CandleChart", self)
-        try:
-            start, anchor_price = obj["anchors"][0]
-            prices = projected_prices(obj["closes"], float(anchor_price))
-            interval = int(obj["interval"])
-            if interval <= 0:
-                return
-        except (KeyError, IndexError, TypeError, ValueError):
-            return
-        path = QPainterPath()
-        for index, price in enumerate(prices):
-            point = QPointF(self.time_x(start+index*interval), self.price_y(price))
-            if index:
-                path.lineTo(point)
-            else:
-                path.moveTo(point)
-        if not path.boundingRect().adjusted(-10, -10, 10, 10).intersects(main):
-            return
-        shade = QColor(obj["color"])
-        shade.setAlpha(round(255*max(0, min(100, int(obj.get("opacity", 75))))/100))
-        style = {"solid": Qt.PenStyle.SolidLine, "dash": Qt.PenStyle.DashLine,
-                 "dot": Qt.PenStyle.DotLine}.get(obj.get("style"), Qt.PenStyle.SolidLine)
-        p.setPen(QPen(shade, obj["width"], style))
-        p.drawPath(path)
-        stroker = QPainterPathStroker()
-        stroker.setWidth(max(10, obj["width"]+6))
-        self.hit_paths[obj["id"]] = stroker.createStroke(path)
-        if obj["id"] == self.selected_id:
-            p.setBrush(QColor(color("surface")))
-            p.setPen(QPen(QColor(color("text_secondary")), 1))
-            p.drawEllipse(QPointF(self.time_x(start), self.price_y(anchor_price)), 4, 4)
-            p.setBrush(Qt.BrushStyle.NoBrush)
 
     def object_path(self, obj):
         self = cast("CandleChart", self)
@@ -147,9 +93,6 @@ class ChartRenderer:
         p.setClipRect(main)
         for obj in sorted(objects, key=lambda item: item['tool'] != 'region'):
             if obj.get("hidden") or self.bar not in obj.get("bars", BARS):
-                continue
-            if obj["tool"] == "price_pattern":
-                self.draw_pattern_object(p, obj, main)
                 continue
             path, points, labels = self.object_path(obj)
             if not path.boundingRect().adjusted(-120, -30, 120, 30).intersects(main):
@@ -446,10 +389,18 @@ class ChartRenderer:
             catalog = self.book.catalog if self.book else BUILTIN_CATALOG
             instance = instance_from_record(setting, catalog)
             definition = catalog.resolve(instance.definition, instance.definition_revision)
+            r_times = result.times
+            if not r_times:
+                continue
+            left_t = self.left_time if self.left_time is not None else self.times[0]
+            r_start = max(0, bisect_left(r_times, left_t) - 1)
+            r_end = min(len(r_times), bisect_right(r_times, left_t + self.count * self.interval) + 1)
+            if r_start >= r_end:
+                continue
             for plot in definition.plots:
                 if plot.target == "overlay":
-                    draw_plot(p, plot, result.outputs.get(plot.output, ()), self.times, start=start, end=end,
-                        x_at=lambda i: main.left() + (self.times[i]-self.left_time)/interval*step + step*.5,
+                    draw_plot(p, plot, result.outputs.get(plot.output, ()), r_times, start=r_start, end=r_end,
+                        x_at=lambda i, ts=r_times: main.left() + (ts[i]-left_t)/interval*step + step*.5,
                         y_at=lambda value: bottom-(value-low)*sy, bounds=main, style=instance.plots[plot.id],
                         bar=self.render_bar, bar_width=max(1., step*.64))
         p.restore()
@@ -501,11 +452,14 @@ class ChartRenderer:
         start, end = self.visible()
         left, step = self.left_index(), main.width()/self.count
         self.draw_market_layer(p)
-        self.draw_pattern_selection(p, main)
         if start >= end:
             self.draw_object_layer(p)
             p.setPen(QColor(color("text_muted")))
-            p.drawText(main, Qt.AlignmentFlag.AlignCenter, "当前时间范围暂无 K 线")
+            state = ""
+            if self.service is not None:
+                state = self.service.chart_feed.history_state.get((self.instrument, self.render_bar), "")
+            message = "正在加载历史 K 线…" if "加载" in state else "当前时间范围暂无 K 线"
+            p.drawText(main, Qt.AlignmentFlag.AlignCenter, message)
             p.end()
             return
         cursor = self.point(self.snap_target[:2]) if self.snap_target is not None else self.pointer

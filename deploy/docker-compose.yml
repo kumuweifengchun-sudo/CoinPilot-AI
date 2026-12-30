@@ -1,0 +1,79 @@
+services:
+  timescaledb:
+    image: timescale/timescaledb:latest-pg16
+    container_name: coinpilot-timescaledb
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-coinpilot}
+      POSTGRES_USER: ${POSTGRES_USER:-coinpilot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 .env 中设置 POSTGRES_PASSWORD}
+      TZ: UTC
+    command:
+      - postgres
+      - -c
+      - shared_buffers=512MB
+      - -c
+      - effective_cache_size=1536MB
+      - -c
+      - maintenance_work_mem=128MB
+      - -c
+      - work_mem=16MB
+      - -c
+      - max_connections=100
+      - -c
+      - wal_compression=on
+    ports:
+      # 仅绑定宿主机回环，禁止数据库端口暴露到公网
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - ./data/pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-coinpilot} -d ${POSTGRES_DB:-coinpilot}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    mem_limit: 1536m
+
+  api:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.server
+    image: coinpilot-ai-server:latest
+    container_name: coinpilot-api
+    restart: unless-stopped
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-coinpilot}:${POSTGRES_PASSWORD}@timescaledb:5432/${POSTGRES_DB:-coinpilot}
+      COINPILOT_API_TOKEN: ${COINPILOT_API_TOKEN:?请在 .env 中设置 COINPILOT_API_TOKEN}
+      OKX_BASE_URL: ${OKX_BASE_URL:-https://www.okx.com}
+      COINPILOT_DEFAULT_SYMBOLS: ${COINPILOT_DEFAULT_SYMBOLS:-BTC-USDT-SWAP,ETH-USDT-SWAP,SOL-USDT-SWAP,BNB-USDT-SWAP,XRP-USDT-SWAP,DOGE-USDT-SWAP,ADA-USDT-SWAP,AVAX-USDT-SWAP,LINK-USDT-SWAP,SUI-USDT-SWAP,BCH-USDT-SWAP,LTC-USDT-SWAP,UNI-USDT-SWAP,AAVE-USDT-SWAP,DOT-USDT-SWAP,NEAR-USDT-SWAP,APT-USDT-SWAP,ARB-USDT-SWAP,OP-USDT-SWAP,TRX-USDT-SWAP}
+      COINPILOT_SYNC_BARS: ${COINPILOT_SYNC_BARS:-5m,15m,1H,4H,1D}
+      COINPILOT_SPOT_BARS: ${COINPILOT_SPOT_BARS:-15m,1H,4H,1D}
+      COINPILOT_BACKFILL_DAYS_LONG: ${COINPILOT_BACKFILL_DAYS_LONG:-1095}
+      COINPILOT_BACKFILL_DAYS_HOUR: ${COINPILOT_BACKFILL_DAYS_HOUR:-180}
+      COINPILOT_BACKFILL_DAYS_MINUTE: ${COINPILOT_BACKFILL_DAYS_MINUTE:-60}
+      COINPILOT_BACKFILL_DAYS_5M: ${COINPILOT_BACKFILL_DAYS_5M:-30}
+      COINPILOT_SYNC_INTERVAL_SECONDS: ${COINPILOT_SYNC_INTERVAL_SECONDS:-300}
+      COINPILOT_ORDERBOOK_INTERVAL_SECONDS: ${COINPILOT_ORDERBOOK_INTERVAL_SECONDS:-60}
+      COINPILOT_SYNC_ENABLED: ${COINPILOT_SYNC_ENABLED:-true}
+      COINPILOT_DERIVATIVES_ENABLED: ${COINPILOT_DERIVATIVES_ENABLED:-true}
+      COINPILOT_SPOT_ENABLED: ${COINPILOT_SPOT_ENABLED:-true}
+      COINPILOT_ORDERBOOK_ENABLED: ${COINPILOT_ORDERBOOK_ENABLED:-true}
+      COINPILOT_EXECUTION_ENABLED: ${COINPILOT_EXECUTION_ENABLED:-true}
+      COINPILOT_EXECUTION_POLL_SECONDS: ${COINPILOT_EXECUTION_POLL_SECONDS:-15}
+      COINPILOT_SIGNAL_FOLLOW_ENABLED: ${COINPILOT_SIGNAL_FOLLOW_ENABLED:-true}
+      COINPILOT_SIGNAL_POLL_SECONDS: ${COINPILOT_SIGNAL_POLL_SECONDS:-10}
+      COINPILOT_DEFAULT_SIGNAL_CHANNELS: ${COINPILOT_DEFAULT_SIGNAL_CHANNELS:-heyue151}
+      OKX_DEMO_API_KEY: ${OKX_DEMO_API_KEY:-}
+      OKX_DEMO_SECRET_KEY: ${OKX_DEMO_SECRET_KEY:-}
+      OKX_DEMO_PASSPHRASE: ${OKX_DEMO_PASSPHRASE:-}
+      OKX_LIVE_API_KEY: ${OKX_LIVE_API_KEY:-}
+      OKX_LIVE_SECRET_KEY: ${OKX_LIVE_SECRET_KEY:-}
+      OKX_LIVE_PASSPHRASE: ${OKX_LIVE_PASSPHRASE:-}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+    ports:
+      - "${API_BIND:-127.0.0.1}:${API_PORT:-8000}:8000"
+    mem_limit: 1024m

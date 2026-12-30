@@ -19,7 +19,6 @@ from coinpilot_ai.charts.dialogs import ColorButton, DrawingDialog, EmaDialog
 from coinpilot_ai.market.candles import CandleStream, valid_candles
 from coinpilot_ai.charts.state import OBJECT_NAMES, ChartBook, drawing, ema_values, trade_lines
 from coinpilot_ai.charts.position import position_metrics
-from coinpilot_ai.charts.pattern import projected_prices
 from coinpilot_ai.market.series import ChartSeries
 from coinpilot_ai.market.buffer import CandleBuffer
 from coinpilot_ai.application.service import CockpitService
@@ -31,6 +30,12 @@ from coinpilot_ai.workbench.window import Workbench
 class EmptyVault:
     def read(self, key):
         return None
+
+    def write(self, key, value):
+        pass
+
+    def delete(self, key):
+        pass
 
 
 def candles(count=300, begin=1700000000000, interval=900000):
@@ -63,14 +68,11 @@ def test_shared_indicator_result_is_reused_for_same_pair_and_revision(service):
 def test_inactive_cache_is_bounded_without_evicting_monitoring_or_pending(service):
     feed = service.chart_feed
     selected = (service.selected, service.bar)
-    chart, indicator, rule_pair, pending = [(f"{name}-USDT-SWAP", "15m")
-                                          for name in ("ETH", "SOL", "XRP", "DOGE")]
+    chart, indicator, pending = [(f"{name}-USDT-SWAP", "15m") for name in ("ETH", "SOL", "DOGE")]
     service.chart_pairs = {chart}
     service.indicator_pairs = {indicator}
-    service.store.put("rule", "active", {"instrument": rule_pair[0], "enabled": True,
-        "conditions": [{"metric": "indicator", "bar": rule_pair[1]}]}, service.environment)
     feed.pending.add((pending, False))
-    protected = {selected, chart, indicator, rule_pair, pending}
+    protected = {selected, chart, indicator, pending}
     for pair in protected:
         feed.merge(pair, candles(5))
         feed.get_series(pair)
@@ -161,76 +163,6 @@ def drag(chart, start, end):
     QTest.mouseRelease(chart, Qt.MouseButton.LeftButton, pos=QPoint(*end))
 
 
-def test_price_pattern_select_place_move_edit_and_undo(chart, app):
-    chart.set_tool("price_pattern")
-    source_first, source_last = chart.times[-75], chart.times[-55]
-    start = (round(chart.time_x(source_first)), 190)
-    end = (round(chart.time_x(source_last)), 190)
-    drag(chart, start, end)
-    assert chart.pattern_selection is None
-    assert chart.preview is not None and len(chart.preview["closes"]) == 21
-    assert chart.preview["source_start"] == source_first
-    target = QPoint(round(chart.time_x(chart.times[-35])), 205)
-    QTest.mouseClick(chart, Qt.MouseButton.LeftButton, pos=target)
-    assert chart.tool == "cursor" and chart.preview is None
-    obj = deepcopy(chart.objects[-1])
-    assert obj["tool"] == "price_pattern" and obj["bars"] == ["15m"]
-    assert obj["anchors"][0][0] == chart.times[-35]
-    assert len(projected_prices(obj["closes"], obj["anchors"][0][1])) == 21
-    chart.repaint()
-    assert obj["id"] in chart.hit_paths
-    anchor = chart.point(obj["anchors"][0])
-    drag(chart, (round(anchor.x()), round(anchor.y())), (round(anchor.x())+45, round(anchor.y())-16))
-    moved = deepcopy(chart.objects[-1])
-    assert moved["anchors"][0][0] > obj["anchors"][0][0]
-    assert moved["anchors"][0][1] > obj["anchors"][0][1]
-    dialog = DrawingDialog(moved)
-    require(dialog.pattern_opacity).setValue(35)
-    dialog.accept()
-    assert dialog.result_object["opacity"] == 35
-    dialog.deleteLater()
-    chart.book.undo(chart.environment, chart.instrument)
-    assert chart.objects[-1]["anchors"] == obj["anchors"]
-    chart.book.undo(chart.environment, chart.instrument, redo=True)
-    assert chart.objects[-1]["anchors"] == moved["anchors"]
-    assert ChartBook(chart.service.store).objects(chart.environment, chart.instrument)[-1] == moved
-
-
-def test_price_pattern_can_be_cancelled_and_is_period_scoped(chart):
-    chart.set_tool("price_pattern")
-    drag(chart, (round(chart.time_x(chart.times[-70])), 190),
-         (round(chart.time_x(chart.times[-65])), 190))
-    assert chart.preview is not None
-    QTest.keyClick(chart, Qt.Key.Key_Escape)
-    assert chart.preview is None and chart.objects == [] and chart.tool == "cursor"
-    chart.set_tool("price_pattern")
-    drag(chart, (round(chart.time_x(chart.times[-70])), 190),
-         (round(chart.time_x(chart.times[-65])), 190))
-    future = chart.times[-1]+3*chart.interval
-    QTest.mouseClick(chart, Qt.MouseButton.LeftButton,
-                     pos=QPoint(round(chart.time_x(future)), 200))
-    assert chart.objects[-1]["anchors"][0][0] == future
-    chart.repaint()
-    assert chart.objects[-1]["id"] in chart.hit_paths
-    chart.set_context("demo", chart.instrument, "1H")
-    chart.set_data(candles(100, interval=3600000))
-    chart.repaint()
-    assert chart.objects[-1]["id"] not in chart.hit_paths
-
-
-def test_price_pattern_preview_keeps_time_axis_navigation(chart):
-    chart.set_tool("price_pattern")
-    drag(chart, (round(chart.time_x(chart.times[-70])), 190),
-         (round(chart.time_x(chart.times[-60])), 190))
-    assert chart.preview is not None
-    old_count = chart.count
-    _, volume = chart.plot_rects()
-    y = round(volume.bottom()+12)
-    drag(chart, (400, y), (470, y))
-    assert chart.count < old_count
-    assert chart.preview is not None and chart.tool == "price_pattern"
-
-
 def test_pan_both_axes_and_new_quotes_keep_manual_view(chart):
     left, low, high = chart.left_time, chart.low, chart.high
     drag(chart, (430, 170), (510, 215))
@@ -244,6 +176,42 @@ def test_pan_both_axes_and_new_quotes_keep_manual_view(chart):
     chart.auto()
     chart.latest()
     assert chart.follow and chart.auto_scale
+
+
+def test_latest_restores_auto_scale_and_fits_latest_prices(service, app):
+    from PyQt6.QtWidgets import QPushButton
+    panel = ChartPanel(service)
+    panel.resize(950, 530)
+    panel.show()
+    app.processEvents()
+    try:
+        rows = []
+        begin, interval = 1700000000000, 900000
+        for i in range(300):
+            base = 11000.0 if i < 150 else 80000.0
+            rows.append([str(begin + i * interval), str(base), str(base + 200.0), str(base - 200.0), str(base + 50.0), "10", "0", "0", "1"])
+        canvas = panel.canvas
+        canvas.set_data(rows)
+        canvas.follow = False
+        canvas.auto_scale = False
+        canvas.left_time = canvas.times[20]
+        canvas.low, canvas.high = 10500.0, 11500.0
+        canvas.change_view(request_older=False)
+        assert not panel.auto_button.isChecked()
+        assert canvas.high < 80000.0
+
+        latest_button = next(btn for btn in panel.findChildren(QPushButton) if btn.text() == "最新")
+        latest_button.click()
+        app.processEvents()
+
+        latest_high, latest_low = float(rows[-1][2]), float(rows[-1][3])
+        assert canvas.follow and canvas.auto_scale
+        assert panel.auto_button.isChecked()
+        assert canvas.left_time == pytest.approx(canvas.times[-1] - (canvas.count - 5) * canvas.interval)
+        assert canvas.low <= latest_low and latest_high <= canvas.high
+    finally:
+        panel.close()
+        panel.deleteLater()
 
 
 def test_time_zoom_anchors_pointer_and_price_axis_reset(chart):
@@ -690,7 +658,7 @@ def test_menu_and_double_click_copy_clicked_price(chart, app, service):
     expected = chart.price_at(pos)
     menu = chart.context_menu(pos)
     actions = {a.text(): a for a in menu.actions()}
-    assert {'复制价格', '提醒…', '快捷下单', '封闭区域填色…'} <= actions.keys()
+    assert {'复制价格', '快捷下单', '封闭区域填色…'} <= actions.keys()
     assert not actions['封闭区域填色…'].isEnabled()
     actions['复制价格'].trigger()
     assert app.clipboard().text() == expected
@@ -708,8 +676,7 @@ def test_menu_and_double_click_copy_clicked_price(chart, app, service):
     menu.deleteLater()
 
 
-def test_chart_shortcut_prefills_only_and_alert_cancel_environment_guard(service, app, monkeypatch):
-    from coinpilot_ai.workbench import window as module
+def test_chart_shortcut_prefills_only_and_ignores_other_environment(service, app):
     service.fetch_candles = lambda inst, bar: None
     window = Workbench(service)
     try:
@@ -720,35 +687,6 @@ def test_chart_shortcut_prefills_only_and_alert_cancel_environment_guard(service
         assert not service.store.list('local_order', service.scope)
         window.chart_order('live', service.selected, '7', 'long')
         assert window.trade.price.text() == '60000.1'
-        service.quotes[service.selected] = {'price': '62000'}
-        captured = []
-        def cancel(dialog):
-            assert window.pages.currentIndex() == 0
-            assert dialog.parentWidget() is window.chart.canvas.window()
-            assert dialog.windowTitle() == '价格提醒 · 模拟环境'
-            captured.append(dialog)
-            return 0
-        monkeypatch.setattr(module.RuleDialog, 'exec', cancel)
-        window.chart_alert('demo', service.selected, '60000.1')
-        assert not service.rules()
-        assert captured[-1].rows[0][2].currentData() == 'below'
-        assert captured[-1].rows[0][3].text() == '60000.1'
-        def save(dialog):
-            assert window.pages.currentIndex() == 0
-            dialog._accept()
-            return 1
-        monkeypatch.setattr(module.RuleDialog, 'exec', save)
-        window.chart_alert('demo', service.selected, '63000')
-        assert window.pages.currentIndex() == 0
-        assert len(service.rules()) == 1
-        assert service.rules()[0][1]['conditions'][0]['threshold'] == '63000'
-        def switch(dialog):
-            dialog._accept()
-            service.generation += 1
-            return 1
-        monkeypatch.setattr(module.RuleDialog, 'exec', switch)
-        window.chart_alert('demo', service.selected, '64000')
-        assert len(service.rules()) == 1
     finally:
         window.exiting = True
         window.close()
@@ -1144,17 +1082,6 @@ def test_old_stream_frame_does_not_refresh_cached_recent_candle(service):
     service.candles[pair] = rows
     service.chart_feed.receive(pair, rows[:1])
     assert pair not in service.candle_times
-
-
-def test_volume_rule_requires_continuous_closed_candles():
-    from coinpilot_ai.trading.alerts import AlertEngine
-    engine = AlertEngine()
-    pair = ("BTC-USDT-SWAP", "15m")
-    rows = candles(30)
-    condition = {"metric": "volume_ratio", "bar": "15m"}
-    assert engine.metric(condition, pair[0], {}, [], {pair: rows}, 0, True) is not None
-    del rows[-10]
-    assert engine.metric(condition, pair[0], {}, [], {pair: rows}, 0, True) is None
 
 
 def test_visible_render_performance_5000_candles_100_objects(chart):
@@ -1741,48 +1668,6 @@ def test_lod_chart_time_mapping_matches_rendered_bar(chart, service):
 
 
 
-def test_replay_page_reads_old_view_without_future_or_live_series(service, app, monkeypatch):
-    from coinpilot_ai.research.replay_panel import ReplayPage
-    from coinpilot_ai.market.history import HistoryData
-    data = CandleBuffer(candles(10000))
-    inst, bar = service.selected, service.bar
-    session_id = "window-test"
-    service.store.put("replay_session", session_id, {"cursor": 9000})
-    snapshot = HistoryData.create(data, 900000)
-    page = ReplayPage(service)
-    monkeypatch.setattr(service.chart_feed, "get_series", lambda *_: pytest.fail("回放不得读取实时序列"))
-    page.pending = (inst, bar, data[0][0], data[-1][0], session_id, "0", "0")
-    try:
-        page.loaded(snapshot, None)
-        finish_jobs(service)
-        assert len(require(page.session).visible()) == 6000
-        assert page.chart.times[-1] == data[9000][0]
-        page.chart.follow = False
-        page.chart.left_time = data[100][0]
-        page.chart.count = 100
-        page.refresh_chart()
-        finish_jobs(service)
-        assert data[100][0] in page.chart.times
-        assert len(page.chart.times) < 500
-        page.chart.latest()
-        page.refresh_chart()
-        finish_jobs(service)
-        assert page.chart.times[-1] == data[9000][0]
-        assert page.chart.rows == require(page.session).visible()
-        page.chart.follow = False
-        page.chart.count = 10000
-        page.chart.left_time = data[0][0]
-        page.refresh_chart()
-        finish_jobs(service)
-        assert require(page.series).pair[1] != bar
-        assert page.chart.times[-1] <= data[9000][0]
-        assert len(page.chart.times) < 2000
-    finally:
-        page.shutdown()
-        page.deleteLater()
-    assert snapshot.closed
-
-
 def test_strategy_page_computes_in_background_and_closes_dataset(service, app):
     from coinpilot_ai.research.strategy_panel import StrategyPage
     from coinpilot_ai.market.history import HistoryData
@@ -1889,3 +1774,124 @@ def test_monthly_visible_range_does_not_request_phantom_gaps(service, monkeypatc
     service.chart_feed.ensure_range(pair, begin, 5)
     finish_jobs(service)
     assert calls == []
+
+
+def test_pan_drag_stays_anchored_when_older_history_prepends(chart, service, app):
+    feed, pair = service.chart_feed, (service.selected, service.bar)
+    interval = chart.interval
+    later = candles(300, begin=1_700_300_000_000, interval=interval)
+    earlier = candles(300, begin=1_700_300_000_000 - 300 * interval, interval=interval)
+    feed.merge(pair, later, persist=False)
+    series = feed.get_series(pair)
+    finish_jobs(service)
+    chart.bind_series(series)
+    chart.follow = False
+    chart.left_time = series.data.times[20]
+    chart.repaint()
+    start_left = chart.left_time
+    main, _ = chart.plot_rects()
+    start_pos = QPointF(420, 180)
+    QApplication.sendEvent(chart, QMouseEvent(QMouseEvent.Type.MouseButtonPress, start_pos, start_pos,
+        Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier))
+    mid_pos = QPointF(460, 180)
+    QApplication.sendEvent(chart, QMouseEvent(QMouseEvent.Type.MouseMove, mid_pos, mid_pos,
+        Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier))
+    expected_mid = start_left - (mid_pos.x() - start_pos.x()) / main.width() * chart.count * interval
+    assert chart.left_time == pytest.approx(expected_mid)
+    # 拖动期间后台前补 300 根历史，times[0] 前移，但画布时间位置必须连续跟手、不跳飞。
+    feed.merge(pair, earlier, persist=False)
+    finish_jobs(service)
+    chart.bind_series(series)
+    end_pos = QPointF(500, 180)
+    QApplication.sendEvent(chart, QMouseEvent(QMouseEvent.Type.MouseMove, end_pos, end_pos,
+        Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier))
+    QApplication.sendEvent(chart, QMouseEvent(QMouseEvent.Type.MouseButtonRelease, end_pos, end_pos,
+        Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier))
+    expected_end = start_left - (end_pos.x() - start_pos.x()) / main.width() * chart.count * interval
+    assert chart.left_time == pytest.approx(expected_end)
+
+
+def test_history_fill_preserves_cached_indicators_and_skips_main_rebuild_for_pane_only(service, app):
+    feed, pair = service.chart_feed, (service.selected, service.bar)
+    interval = 900_000
+    later = candles(200, begin=1_700_200_000_000, interval=interval)
+    earlier = candles(100, begin=1_700_200_000_000 - 100 * interval, interval=interval)
+    service.chart_book.save_indicators([
+        {"id": "ema20", "kind": "EMA", "params": {"period": 20}, "bar": "chart", "color": "#4f8cff", "width": 1.5, "visible": True},
+        {"id": "rsi14", "kind": "RSI", "params": {"period": 14}, "bar": "chart", "color": "#f5b041", "width": 1.5, "visible": True},
+    ])
+    feed.merge(pair, later, persist=False)
+    series = feed.get_series(pair)
+    finish_jobs(service)
+    panel = ChartPanel(service)
+    panel.resize(950, 560)
+    panel.show()
+    app.processEvents()
+    try:
+        panel.flush_refresh()
+        finish_jobs(service)
+        panel.flush_refresh()
+        assert len(panel.canvas.indicator_results) == 2
+        assert all(len(res.times) == 200 for _, res in panel.canvas.indicator_results)
+        # 补入较早缺失段后，规则侧默认仍等待新版，而图表渲染侧在后台重算期间保留旧版缓存不闪白。
+        feed.merge(pair, earlier, persist=False)
+        finish_series(app, series)
+        strict = feed.indicator(series, {"id": "rsi14", "kind": "RSI", "params": {"period": 14}, "bar": "chart", "color": "#f5b041", "width": 1.5, "visible": True})
+        stale = feed.indicator(series, {"id": "rsi14", "kind": "RSI", "params": {"period": 14}, "bar": "chart", "color": "#f5b041", "width": 1.5, "visible": True}, allow_stale=True)
+        assert strict.times == ()
+        assert len(stale.times) == 200
+        panel.canvas.bind_series(series)
+        assert all(len(res.times) == 200 for _, res in panel.canvas.indicator_results)
+        panel.canvas.repaint()
+        for strip in panel.indicator_strips:
+            strip.repaint()
+        finish_jobs(service)
+        panel.flush_refresh()
+        assert all(len(res.times) == 300 for _, res in panel.canvas.indicator_results)
+
+        # 仅副图指标结果变化时，不应触发主图缓存层重建。
+        panel.canvas.repaint()
+        builds = panel.canvas.market_builds
+        service.chart_book.save_indicators([
+            {"id": "rsi14", "kind": "RSI", "params": {"period": 14}, "bar": "chart", "color": "#f5b041", "width": 1.5, "visible": True},
+        ])
+        finish_jobs(service)
+        panel.canvas.calculate_indicators()
+        panel.canvas.repaint()
+        builds = panel.canvas.market_builds
+        from coinpilot_ai.market.indicators import IndicatorResult
+        setting, existing = panel.canvas.indicator_results[0]
+        panel.canvas.indicator_results = [(setting, IndicatorResult(existing.kind, (), {}, (), existing.definition_id, existing.revision, existing.metadata))]
+        panel.indicators_ready(pair)
+        assert panel.refresh_timer.isActive()
+        panel.flush_refresh()
+        panel.canvas.repaint()
+        assert panel.canvas.market_builds == builds
+    finally:
+        panel.close()
+        panel.deleteLater()
+
+
+def test_out_of_view_far_history_prepend_does_not_rebuild_visible_market_layer(chart, service, app):
+    feed, pair = service.chart_feed, (service.selected, service.bar)
+    interval = chart.interval
+    main_rows = candles(2000, begin=1_702_000_000_000, interval=interval)
+    far_earlier = candles(300, begin=1_702_000_000_000 - 300 * interval, interval=interval)
+    feed.merge(pair, main_rows, persist=False)
+    series = feed.get_series(pair)
+    finish_jobs(service)
+    chart.bind_series(series)
+    chart.follow = False
+    chart.left_time = series.data.times[1850]
+    chart.count = 80
+    chart.repaint()
+    builds = chart.market_builds
+    received = []
+    feed.series_changed.connect(lambda change: received.append(change))
+    feed.merge(pair, far_earlier, persist=False)
+    finish_series(app, series)
+    assert received
+    affected = chart.bind_series(series, received[-1])
+    chart.repaint()
+    assert not affected
+    assert chart.market_builds == builds

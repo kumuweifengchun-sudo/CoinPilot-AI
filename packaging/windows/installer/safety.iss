@@ -17,6 +17,17 @@ begin
   if Result then CloseHandle(Handle);
 end;
 
+procedure CloseProcessByName(ImageName: string);
+var
+  ResultCode: Integer;
+begin
+  ImageName := Trim(ImageName);
+  if ImageName = '' then exit;
+  { 托盘程序会拦截 WM_CLOSE 隐藏窗口，因此使用 /F /T 结束目标进程树以释放文件锁。 }
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM "' + ImageName + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Log('自动关闭进程 ' + ImageName + '，返回码：' + IntToStr(ResultCode));
+end;
+
 function CommandExecutable(Command: string): string;
 var
   I: Integer;

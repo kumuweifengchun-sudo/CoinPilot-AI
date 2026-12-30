@@ -203,6 +203,9 @@ class IndicatorEditor(QDialog):
             expected_revision=self.expected_revision, confirmed=True)
         self.identity, self.expected_revision = program.definition.id, program.definition.revision
         self.saved_program, self.saved_source = program, source
+        push_fn = getattr(self.service, "push_indicator_to_cloud", None)
+        if callable(push_fn):
+            push_fn(program, source, self.language)
         self.service.updated.emit("indicator_definitions")
         return program
 

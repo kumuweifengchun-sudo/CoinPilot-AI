@@ -50,7 +50,7 @@ def test_all_entrypoints_select_existing_settings_page(unified, app):
     assert all(len(action.text()) <= 4 for action in controller.menu.actions() if not action.isSeparator())
     window = controller.window
     page = window.settings_page
-    assert set(page.section_indices) == {'常规与网络', '图表', '工作区布局', 'OKX 账户', 'AI 服务', '提示词模板', '提醒规则', '桌面与通知', '软件更新'}
+    assert set(page.section_indices) == {'常规与网络', '图表', '工作区布局', '交易环境', '服务器配置', 'AI 服务', '软件更新'}
     widget.open_settings()
     assert window.pages.currentWidget() is page
     assert page.tabs.currentWidget() is page.preferences
@@ -81,21 +81,19 @@ def test_preferences_save_discard_and_navigation_preserve_drafts(unified, app):
     editor.proxy_port_spin.setValue(1080)
     page.provider_name.setText('未保存的模型草稿')
     page.ai_key.setText('temporary-test-key')
-    page.template_body.setPlainText('未保存的提示词')
     window.pages.setCurrentIndex(0)
     widget.open_settings()
     assert editor.symbol_edits[0].text() == 'HYPEUSDT'
     assert widget.config['symbol1'] == DEFAULT_CONFIG['symbol1']
     assert page.provider_name.text() == '未保存的模型草稿'
     assert page.ai_key.text() == 'temporary-test-key'
-    assert page.template_body.toPlainText() == '未保存的提示词'
     editor._save()
     assert widget.config['symbol1'] == 'HYPEUSDT' and widget.config['proxy_port'] == 1080
     assert editor.isVisible() and window.pages.currentWidget() is page
-    editor.symbol_edits[0].setText('SOLUSDT')
+    editor.symbol_edits[0].setText('SOL')
     editor.proxy_port_spin.setValue(8080)
     editor.reject()
-    assert editor.symbol_edits[0].text() == 'HYPEUSDT' and editor.proxy_port_spin.value() == 1080
+    assert editor.symbol_edits[0].text() == 'HYPE' and editor.proxy_port_spin.value() == 1080
     assert editor.isVisible()
 
 

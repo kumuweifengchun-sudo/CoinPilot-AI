@@ -23,10 +23,10 @@ DEFAULT_CONFIG = {
     "price_source": "auto",
     "ui_theme": "okx_dark",
     "auto_check_updates": True,
-    "proxy_enabled": True, "proxy_type": "socks5", "proxy_host": "127.0.0.1", "proxy_port": 7897,
+    "proxy_enabled": False, "proxy_type": "socks5", "proxy_host": "127.0.0.1", "proxy_port": 7897,
 }
 PROXY_LABELS = {"socks5": "SOCKS5", "http": "HTTP"}
-SOURCE_LABELS = {"auto": "自动（三源）", "binance": "币安（Binance）", "okx": "欧易（OKX）", "bybit": "Bybit"}
+SOURCE_LABELS = {"auto": "自动", "okx": "欧易（OKX）"}
 LIMITS = {
     "text_size": (8, 64), "bg_opacity": (0, 1), "update_interval": (5, 300),
     "cycle_interval": (3, 60), "pos_x": (-100000, 100000), "pos_y": (-100000, 100000),
@@ -56,11 +56,29 @@ def normalize_proxy_host(value):
 
 def normalize_symbol(value):
     if not isinstance(value, str):
-        raise ValueError("请输入交易对代码，例如 BTCUSDT。")
+        raise ValueError("请输入币种名称，例如 BTC、ETH 或 BTCUSDT。")
     value = value.strip().upper()
+    if value.endswith("-USDT-SWAP"):
+        value = value[:-10] + "USDT"
     if not re.fullmatch(r"[A-Z0-9]{2,30}", value):
-        raise ValueError("交易对需为 2～30 位英文字母或数字，例如 BTCUSDT。")
+        raise ValueError("币种代码需为 2～30 位英文字母或数字，例如 BTC、ZEC 或 BTCUSDT。")
+    if value in ("USDT", "USDC", "USD") or value.endswith("USDC"):
+        raise ValueError("仅支持 USDT 交易对，例如 BTC、ZEC 或 BTCUSDT。")
+    if not value.endswith("USDT"):
+        if len(value) + 4 > 30:
+            raise ValueError("币种代码长度超出限制，例如 BTC、ZEC 或 BTCUSDT。")
+        value = value + "USDT"
     return value
+
+
+def display_symbol(value: str) -> str:
+    """将标准 USDT 交易对代码转为界面简洁展示的纯币种名（如 ZECUSDT → ZEC）。"""
+    clean = value.strip().upper()
+    if clean.endswith("-USDT-SWAP") and len(clean) > 10:
+        return clean[:-10]
+    if clean.endswith("USDT") and len(clean) > 4:
+        return clean[:-4]
+    return clean
 
 
 def normalize_hotkey(value):

@@ -1,11 +1,9 @@
-"""回测成交时序与逐笔价位分布的固定样本。"""
-from coinpilot_ai.ui.qt import require
+"""回测成交时序与指标增量一致性校验。"""
 from decimal import Decimal
 
 import pytest
 
 from coinpilot_ai.research.backtest import run_backtest
-from coinpilot_ai.market.microstructure import OrderBook, SequenceGap, TradeTape, volume_profile
 
 
 def test_backtest_enters_next_open_and_uses_stop_on_ambiguous_bar():
@@ -25,28 +23,6 @@ def test_backtest_enters_next_open_and_uses_stop_on_ambiguous_bar():
     assert trade["entry"] == Decimal("4")
     assert trade["cause"] == "stop" and trade["ambiguous"]
     assert trade["net"] < 0
-
-
-def test_book_sequence_gap_and_trade_profile():
-    book = OrderBook()
-    book.apply("snapshot", {"seqId": 10, "ts": "1000", "bids": [["100", "2"]], "asks": [["101", "3"]]})
-    assert book.top()[1][0] == (Decimal("100"), Decimal("2"))
-    book.apply("update", {"prevSeqId": 10, "seqId": 11, "ts": "2000", "bids": [["100", "0"]]})
-    assert book.top()[1] == []
-    with pytest.raises(SequenceGap):
-        book.apply("update", {"prevSeqId": 9, "seqId": 12, "ts": "3000", "bids": []})
-    assert book.sequence is None
-    tape = TradeTape()
-    trades = [{"tradeId": "1", "ts": "1000", "px": "100", "sz": "1", "side": "buy"},
-              {"tradeId": "2", "ts": "2000", "px": "101", "sz": "3", "side": "buy"},
-              {"tradeId": "3", "ts": "3000", "px": "102", "sz": "1", "side": "sell"}]
-    assert tape.ingest(trades)
-    assert not tape.ingest(trades)
-    assert tape.cvd == Decimal("3")
-    tape.ingest([{"tradeId": "4", "ts": "4000", "px": "103", "sz": "1"}])
-    assert not tape.direction_available
-    profile = volume_profile(tape.trades, "1")
-    assert (require(profile)["poc"], require(profile)["val"], require(profile)["vah"]) == (Decimal("101"), Decimal("101"), Decimal("102"))
 
 
 @pytest.mark.parametrize("kind", ["MA", "EMA", "BOLL", "DONCHIAN", "MACD", "RSI", "ATR", "STOCHASTIC", "VWAP", "SUPERTREND", "VOLUME_MA"])

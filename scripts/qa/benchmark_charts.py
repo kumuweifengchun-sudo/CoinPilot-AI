@@ -89,14 +89,15 @@ def main():
         # 独立测量 5 万根的计算/绘制扩展性；下方另测生产窗口限制。
         feed.MEMORY_CANDLE_LIMIT = 60000
         for count in (5000, 20000, 50000):
-            service.candles[pair] = candles(count)
+            from coinpilot_ai.market.buffer import CandleBuffer
+            service.candles[pair] = CandleBuffer(candles(count))
             series = feed.get_series(pair)
             drain(series)
             feed.raw_index(pair)
 
             def tick():
-                row = list(service.candles[pair][-1])
-                row[4] = str(float(row[4])+.0001)
+                last = service.candles[pair][-1]
+                row = (last[0], last[1], last[2], last[3], float(last[4]) + 0.0001, last[5], last[6], last[7], last[8])
                 feed.receive(pair, [row])
 
             before = series.converted_rows

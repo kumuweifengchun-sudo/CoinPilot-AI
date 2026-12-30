@@ -35,6 +35,7 @@ class CoinPilotWidget(QWidget):
         self.quotes = {}
         self.current_index = 0
         self.previous_index = 0
+        self._slide_direction = 1
         self.progress = 1.0
         self._drag_pos = None
         self._press_pos = None
@@ -56,6 +57,8 @@ class CoinPilotWidget(QWidget):
         self.settings_router = None
         self.hotkey: GlobalHotkey | None = None
         self._settings_hidden = False
+        self._cloud_price_mode = False
+        self._cloud_refresh_callback = None
         self.setWindowTitle("CoinPilot AI · 币航")
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
@@ -117,8 +120,54 @@ class CoinPilotWidget(QWidget):
         self.update()
 
     def update_prices(self):
-        if not self._closed:
+        if self._closed:
+            return
+        if self._cloud_price_mode:
+            if callable(self._cloud_refresh_callback):
+                self._cloud_refresh_callback()
+            return
+        self.client.refresh_prices(self.symbols)
+
+    def set_cloud_mode(self, enabled: bool, refresh_callback=None) -> None:
+        enabled = bool(enabled)
+        self._cloud_refresh_callback = refresh_callback if enabled else None
+        if self._cloud_price_mode == enabled:
+            return
+        self._cloud_price_mode = enabled
+        if enabled:
+            self.client.refresh_prices([])
+            self.client.cancel("price")
+        elif not self._closed:
             self.client.refresh_prices(self.symbols)
+
+    def accept_cloud_quotes(self, quotes: dict[str, dict[str, object]]) -> None:
+        if self._closed or not self._cloud_price_mode:
+            return
+        from coinpilot_ai.trading.models import instrument_id as swap_instrument_id
+        changed = False
+        for symbol in self.symbols:
+            if symbol not in self.quotes:
+                continue
+            try:
+                inst = swap_instrument_id(symbol)
+            except ValueError:
+                continue
+            record = quotes.get(inst)
+            if not isinstance(record, dict):
+                continue
+            raw_price = record.get("price")
+            if raw_price is None:
+                continue
+            try:
+                price = float(str(raw_price))
+            except ValueError:
+                continue
+            if price > 0:
+                self.quotes[symbol].accept(price, "", "cloud")
+                changed = True
+        if changed:
+            self._resize_to_content()
+            self.update()
 
     def save_configuration(self, candidate, startup_enabled=None):
         def save():
@@ -156,6 +205,8 @@ class CoinPilotWidget(QWidget):
         self.client.reload_icons(self.symbols, clear=clear)
 
     def _price_ready(self, symbol, price, error, source=""):
+        if self._cloud_price_mode and source != "cloud":
+            return
         if symbol in self.quotes and not self._closed:
             self.quotes[symbol].accept(price, error, source)
             self._resize_to_content()
@@ -181,11 +232,11 @@ class CoinPilotWidget(QWidget):
     def _update_tooltip(self):
         quote = self.quotes[self.symbols[self.current_index]]
         shortcut = self.config.get("hide_hotkey", "Alt+Z")
-        origin = SOURCE_NAMES.get(quote.source, "暂无")
+        origin = "云端" if quote.source == "cloud" else SOURCE_NAMES.get(quote.source, "暂无")
         mode = SOURCE_LABELS[self.config.get("price_source", "auto")]
         details = f"\n失败原因：{quote.error}" if quote.error else ""
         self.setToolTip(f"{quote.symbol}\n{quote.status_text()}\n报价来源：{origin} · 当前模式：{mode}"
-                       f"{details}\n单击刷新 · 双击打开交易台\n长按拖动 · 右键打开设置\n{shortcut} 隐藏／显示"
+                       f"{details}\n单击刷新 · 双击打开交易台\n长按拖动 · 右键打开设置\n{shortcut} 隐藏／显示 · Alt+←/→ 切换币种"
                        + (f"\n工作台有 {self.unread_events} 条新提醒" if self.unread_events else ""))
 
     def set_unread_events(self, count):
@@ -228,14 +279,43 @@ class CoinPilotWidget(QWidget):
         y = min(max(self.y(), area.top()), max(area.top(), area.bottom() - self.height() + 1))
         self.move(x, y)
 
+    def step_symbol(self, delta: int) -> None:
+        """手动按方向切换上一个/下一个币种（不受自动轮播开关限制）。"""
+        if self._closed or delta == 0 or len(self.symbols) <= 1:
+            return
+        if self.animation.state() == QVariantAnimation.State.Running:
+            self.animation.stop()
+        self._slide_direction = 1 if delta > 0 else -1
+        self.previous_index = self.current_index
+        self.current_index = (self.current_index + self._slide_direction) % len(self.symbols)
+        self._update_tooltip()
+        self.progress = 0.0
+        self.animation.start()
+        if self.config["cycle_enabled"]:
+            self.cycle_timer.start(self.config["cycle_interval"] * 1000)
+
     def start_slide(self):
         if not self.config["cycle_enabled"] or self.animation.state() == QVariantAnimation.State.Running:
             return
+        self._slide_direction = 1
         self.previous_index = self.current_index
         self.current_index = (self.current_index + 1) % len(self.symbols)
         self._update_tooltip()
         self.progress = 0.0
         self.animation.start()
+
+    def keyPressEvent(self, a0):
+        event = require(a0)
+        if event.modifiers() & Qt.KeyboardModifier.AltModifier:
+            if event.key() == Qt.Key.Key_Left:
+                self.step_symbol(-1)
+                event.accept()
+                return
+            if event.key() == Qt.Key.Key_Right:
+                self.step_symbol(1)
+                event.accept()
+                return
+        super().keyPressEvent(event)
 
     def _animate(self, value):
         self.progress = value
@@ -313,9 +393,10 @@ class CoinPilotWidget(QWidget):
         radius = 7 if self.config.get("mini_mode", True) else 16
         clip.addRoundedRect(rect, radius, radius)
         painter.setClipPath(clip)
-        entries = [(self.current_index, (1 - self.progress) * self.logical_width)]
+        direction = self._slide_direction
+        entries = [(self.current_index, direction * (1 - self.progress) * self.logical_width)]
         if self.progress < 1:
-            entries.insert(0, (self.previous_index, -self.progress * self.logical_width))
+            entries.insert(0, (self.previous_index, -direction * self.progress * self.logical_width))
         for index, offset in entries:
             painter.save()
             painter.translate(offset, 0)

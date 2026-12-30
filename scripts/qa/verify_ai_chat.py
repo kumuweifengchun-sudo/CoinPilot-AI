@@ -109,7 +109,7 @@ def main() -> None:
             scroll.setValue(scroll.maximum())
             QTest.qWait(40)
             assert panel.grab().save(str(output / "order-draft.png"))
-            assert not service.trading.prepared and not service.store.list("local_order", service.scope)
+            assert not service.store.list("local_order", service.scope)
 
             chat.new_conversation("offline", "模拟模型")
             panel.input.setPlainText("测量流式刷新")

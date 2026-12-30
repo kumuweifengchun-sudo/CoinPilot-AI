@@ -110,7 +110,8 @@ def main():
         for i in range(300):
             price = 57900 + i*12 + math.sin(i/6)*230
             rows.append([str(int((now-(300-i)*900)*1000)), str(price), str(price+95), str(price-75), str(price+math.cos(i)*50), str(80+i%13*9), "0", "0", "1"])
-        service.candles[(service.selected, "15m")] = rows
+        from coinpilot_ai.market.buffer import CandleBuffer
+        service.candles[(service.selected, "15m")] = CandleBuffer(rows)
         service.candle_times[(service.selected, "15m")] = now
         service.chart_feed.stream_state = "实时（离线示例）"
         for inst, price in (("BTC-USDT-SWAP", f"{float(rows[-1][4]):.2f}"), ("ETH-USDT-SWAP", "3240.80"), ("SOL-USDT-SWAP", "145.32")):
@@ -120,7 +121,6 @@ def main():
         service.balance = {"totalEq": "10000.00"}
         service.account_error = ""
         service.positions = [{"posId": "demo", "instId": service.selected, "posSide": "net", "pos": "2", "availPos": "2", "mgnMode": "cross", "avgPx": "61000", "upl": "8.41", "lever": "3"}]
-        service.record_event({"name": "BTC 穿越价格观察线（示例）", "instrument": service.selected, "time": now, "source": "okx", "priority": "market", "evidence": [{"metric": "price", "value": "61420.50", "threshold": "61400"}]})
         widget = CoinPilotWidget(config, SettingsStore(path / "settings.json"), start_requests=False)
         cleanup.callback(widget.close)
         from coinpilot_ai.updates.ui import UpdateController
@@ -142,11 +142,6 @@ def main():
             QTest.qWait(80)
             app.processEvents()
             window.grab().save(str(output / (name + ".png")))
-            if index == 1:
-                window.review.detail_tabs.setCurrentIndex(1)
-                app.processEvents()
-                window.grab().save(str(output / "review-history.png"))
-                window.review.detail_tabs.setCurrentIndex(0)
             if index == 0:
                 # 只打开并关闭持仓右键菜单，不选择交易操作。
                 def capture_position_menu() -> None:
@@ -246,15 +241,15 @@ def main():
             dialog.close()
             dialog.deleteLater()
         window.pages.setCurrentIndex(1)
-        for index, name in ((1, "replay"), (2, "strategy")):
+        for index, name in ((1, "strategy"),):
             window.review_tabs.setCurrentIndex(index)
             app.processEvents()
             window.grab().save(str(output / (name + ".png")))
         window.review_tabs.setCurrentIndex(0)
         window.pages.setCurrentIndex(0)
-        window.multi_chart.layout_choice.setCurrentIndex(window.multi_chart.layout_choice.findData(6))
+        window.multi_chart.layout_choice.setCurrentIndex(window.multi_chart.layout_choice.findData(2))
         app.processEvents()
-        window.grab().save(str(output / "six-charts.png"))
+        window.grab().save(str(output / "two-charts.png"))
         window.multi_chart.layout_choice.setCurrentIndex(window.multi_chart.layout_choice.findData(1))
         app.processEvents()
         assert window.chart.geometry() == window.multi_chart.grid_host.contentsRect(), "多图切回单图应铺满盘面"

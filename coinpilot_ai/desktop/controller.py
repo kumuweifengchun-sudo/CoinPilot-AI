@@ -107,12 +107,16 @@ class DesktopController(QObject):
         try:
             self.service = CockpitService(widget.config, config_path.with_suffix(".workbench.sqlite3"),
                                           cache_dir, parent=app, autostart=False)
-            self.service.event_created.connect(self.notify)
+            self.widget.client.set_cloud_relay(self.service.backend)
+            if updater is not None:
+                updater.client.set_cloud_relay(self.service.backend)
+            self.service.message.connect(lambda text: self.notify("status", {"name": "系统消息", "message": text}))
             self.service.updated.connect(self.updated)
             # 纯迷你行情不需要第二套行情订阅、K 线、衍生品和合约目录。
             # 已配置账户（包含本地模拟）或启用提醒时仍立即恢复后台监控。
             if self.service.needs_background_monitoring:
                 self.service.start()
+            self._sync_widget_cloud()
             self.updated("settings")
         except (OSError, ValueError, sqlite3.Error) as exc:
             self.warning = "工作台启动失败，迷你窗口与托盘仍可使用：" + str(exc)
@@ -170,7 +174,10 @@ class DesktopController(QObject):
 
     def configuration_changed(self, config):
         if self.service is not None:
+            self.service.config.update(config)
             self.service.set_proxy(config)
+            if self.service.backend.configured:
+                self.service.refresh_market()
         self.update_tray()
 
     def update_tray(self, *_):
@@ -199,12 +206,30 @@ class DesktopController(QObject):
         self.service.save_settings()
         self.update_tray()
 
+    def _sync_widget_cloud(self):
+        if self.service is None:
+            return
+        enabled = self.service.backend.configured
+        self.widget.set_cloud_mode(enabled, self.service.refresh_market if enabled else None)
+        if enabled:
+            if not self.service.running:
+                self.service.start()
+            self.widget.accept_cloud_quotes(self.service.quotes)
+
     def updated(self, kind):
         if self.service is None:
             return
+        if kind == "backend":
+            self._sync_widget_cloud()
+            self.update_tray()
+            return
+        if kind == "price":
+            if self.service.backend.configured:
+                self.widget.accept_cloud_quotes(self.service.quotes)
+            return
         if kind == "settings":
             self.pause_action.blockSignals(True)
-            self.pause_action.setChecked(self.service.settings.get("notifications_paused", False))
+            self.pause_action.setChecked(bool(self.service.settings.get("notifications_paused", False)))
             self.pause_action.blockSignals(False)
             if self.service.settings.get("notifications_paused"):
                 self.toast.hide()

@@ -7,9 +7,10 @@ from coinpilot_ai.market.intervals import BARS
 from coinpilot_ai.trading.models import instrument_id, number
 from .models import Conversation, ContextPin, JsonValue, Turn, validate_payload, validate_text, validate_timestamp
 from .presets import Preset
-from .prompts import COMPACTION_INSTRUCTIONS, CORE_SYSTEM_INSTRUCTIONS
+from .prompts import COMPACTION_INSTRUCTIONS, CORE_SYSTEM_INSTRUCTIONS, system_instructions_for_mode
 from .providers.base import ModelMessage, ModelRequest, ProviderConfig, ToolCall
 from .store import AiChatStore
+from .tools.base import AiPermissionMode
 
 
 @dataclass(frozen=True)
@@ -55,7 +56,7 @@ class WorkspaceSnapshot:
         validate_timestamp(self.captured_at, "快照时间")
         validate_text(self.scope, "scope", nonempty=True)
         validate_text(self.environment, "环境", nonempty=True)
-        if self.environment not in ("paper", "demo", "live", "replay", "manual") or self.scope.split(":", 1)[0] != self.environment:
+        if self.environment not in ("demo", "live") or self.scope.split(":", 1)[0] != self.environment:
             raise ValueError("快照环境与作用域不一致")
 
     def payload(self) -> dict[str, JsonValue]:
@@ -161,7 +162,8 @@ class ContextBuilder:
 
     def build(self, conversation: Conversation, config: ProviderConfig, snapshot: WorkspaceSnapshot,
               user_text: str, preset: Preset, tools: tuple[dict[str, JsonValue], ...], *,
-              history_before_sequence: int | None = None) -> ModelRequest:
+              history_before_sequence: int | None = None,
+              permission_mode: AiPermissionMode = "plan") -> ModelRequest:
         if snapshot.scope != conversation.scope:
             raise ValueError("工作区与会话作用域不一致")
         pins = self.store.list_pins(conversation.id, scope=conversation.scope)
@@ -172,7 +174,7 @@ class ContextBuilder:
         for turn in self._history(conversation, before_sequence=history_before_sequence)[-self.RECENT_TURNS:]:
             messages.extend(self._turn_messages(turn, conversation.scope, config))
         messages.append(ModelMessage("user", user_text))
-        return ModelRequest(config.model, CORE_SYSTEM_INSTRUCTIONS, tuple(messages), tools,
+        return ModelRequest(config.model, system_instructions_for_mode(permission_mode), tuple(messages), tools,
                             config.stream, config.max_output_tokens)
 
     def compaction(self, conversation: Conversation, config: ProviderConfig,

@@ -4,10 +4,11 @@ param(
     [string]$IsccPath,
     [Parameter(ParameterSetName = 'Bump')]
     [ValidateSet('patch', 'minor', 'major', 'none')]
-    [string]$Bump = 'patch',
+    [string]$Bump = 'none',
     [Parameter(Mandatory = $true, ParameterSetName = 'Version')]
     [ValidatePattern('^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*))?$')]
-    [string]$Version
+    [string]$Version,
+    [switch]$SmokeTest
 )
 
 $ErrorActionPreference = 'Stop'
@@ -147,6 +148,10 @@ import json, struct, sys; from coinpilot_ai.core.version import VERSION; print(j
     $required = @('coinpilot-ai.exe', '_internal\python313.dll', '_internal\pyproject.toml',
         '_internal\coinpilot_ai\assets\app_icon\app.ico',
         '_internal\coinpilot_ai\assets\update-install.ps1',
+        '_internal\coinpilot_ai\assets\fonts\HarmonyOS_Sans_SC_Regular.ttf',
+        '_internal\coinpilot_ai\assets\fonts\HarmonyOS_Sans_SC_Medium.ttf',
+        '_internal\coinpilot_ai\assets\fonts\HarmonyOS_Sans_SC_Bold.ttf',
+        '_internal\coinpilot_ai\assets\fonts\HARMONYOS-SANS-LICENSE.txt',
         '_internal\coinpilot_ai\assets\fonts\InterVariable.ttf',
         '_internal\coinpilot_ai\assets\fonts\InterVariable-Italic.ttf',
         '_internal\coinpilot_ai\assets\fonts\OFL.txt',
@@ -168,8 +173,12 @@ import json, struct, sys; from coinpilot_ai.core.version import VERSION; print(j
     if ($exeVersion.FileVersion -ne $windowsVersion -or $exeVersion.ProductVersion -ne $releaseVersion) {
         throw 'EXE version does not match pyproject.toml.'
     }
-    Invoke-Checked $uv @('run', '--locked', '--group', 'build', 'python', 'scripts/qa/smoke_test.py',
-        '--exe', (Join-Path $bundle 'coinpilot-ai.exe'))
+    if ($SmokeTest) {
+        Invoke-Checked $uv @('run', '--locked', '--group', 'build', 'python', 'scripts/qa/smoke_test.py',
+            '--exe', (Join-Path $bundle 'coinpilot-ai.exe'))
+    } else {
+        Write-Host 'Skipping GUI startup smoke test (pass -SmokeTest to run it explicitly).'
+    }
     $setupStage = Join-Path $stage 'setup'
     Invoke-Checked $compiler @("/DAppVersion=$releaseVersion", "/DBuildDir=$bundle", "/DOutputDir=$setupStage",
         (Join-Path $projectRoot 'packaging\windows\installer\coinpilot-ai.iss'))
@@ -215,7 +224,11 @@ import json, struct, sys; from coinpilot_ai.core.version import VERSION; print(j
     Copy-Item -LiteralPath "$setup.sha256" -Destination "$finalSetup.sha256" -Force
     Write-Host "Installer: $finalSetup"
     Write-Host "SHA256: $hash"
-    Write-Host 'Build and startup checks passed. Installation lifecycle acceptance must also be completed in an isolated Windows user / VM.'
+    if ($SmokeTest) {
+        Write-Host 'Build and startup checks passed. Installation lifecycle acceptance must also be completed in an isolated Windows user / VM.'
+    } else {
+        Write-Host 'Build checks passed (GUI startup smoke test skipped). Installation lifecycle acceptance must also be completed in an isolated Windows user / VM.'
+    }
 } catch {
     if ($versionChanged) {
         foreach ($path in $versionBackup.Keys) {

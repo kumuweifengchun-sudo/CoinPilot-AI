@@ -47,10 +47,24 @@ def test_invalid_types_and_bounds():
     assert len(corrected) == 9
 
 
-@pytest.mark.parametrize("symbol", ["", " ", "BTC/USDT", "比特币", "../BTC", "A" * 31])
+@pytest.mark.parametrize("symbol", ["", " ", "BTC/USDT", "比特币", "../BTC", "A" * 31, "USDT", "BTCUSDC"])
 def test_bad_symbols_are_rejected(symbol):
     with pytest.raises(ValueError):
         normalize_symbol(symbol)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("zec", "ZECUSDT"),
+        ("BTC", "BTCUSDT"),
+        ("1000pepe", "1000PEPEUSDT"),
+        ("ETHUSDT", "ETHUSDT"),
+        ("sol-usdt-swap", "SOLUSDT"),
+    ],
+)
+def test_plain_coin_names_normalize_to_usdt(raw, expected):
+    assert normalize_symbol(raw) == expected
 
 
 def test_atomic_save_preserves_original_on_failure(tmp_path, monkeypatch):
@@ -90,11 +104,11 @@ def test_invalid_proxy_config_restores_defaults(key, value):
 def test_proxy_config_legacy_defaults_and_roundtrip(tmp_path):
     result, corrected = validate_config({"symbol1": "BTCUSDT"})
     assert not corrected
-    assert result["proxy_enabled"] is True
+    assert result["proxy_enabled"] is False
     assert (result["proxy_type"], result["proxy_host"], result["proxy_port"]) == ("socks5", "127.0.0.1", 7897)
     store = SettingsStore(tmp_path / "proxy.json")
-    store.save({**result, "proxy_host": " ::1 ", "proxy_port": 1080, "proxy_enabled": False})
+    store.save({**result, "proxy_host": " ::1 ", "proxy_port": 1080, "proxy_enabled": True})
     loaded = store.load()
     assert loaded["proxy_host"] == "::1"
     assert loaded["proxy_port"] == 1080
-    assert loaded["proxy_enabled"] is False
+    assert loaded["proxy_enabled"] is True

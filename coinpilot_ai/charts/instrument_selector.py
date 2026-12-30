@@ -1,5 +1,5 @@
-"""图表合约选择：自选优先，复用已获取的 OKX 合约目录。"""
-from PyQt6.QtCore import QSignalBlocker, Qt, pyqtSignal
+"""图表合约选择：自选优先，复用已获取的 OKX 合约目录（默认 USDT 永续，直接显示与输入币种名）。"""
+from PyQt6.QtCore import QEvent, QSignalBlocker, QTimer, Qt, pyqtSignal
 from PyQt6.QtWidgets import QComboBox, QCompleter, QSizePolicy
 
 from coinpilot_ai.ui.qt import require
@@ -15,24 +15,32 @@ class InstrumentSelector(QComboBox):
         self._choices = []
         self.setEditable(True)
         self.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        self.setMinimumContentsLength(12)
+        self.setMinimumContentsLength(10)
         self.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setAccessibleName('图表品种')
-        require(self.lineEdit()).setPlaceholderText('搜索币种')
+        editor = require(self.lineEdit())
+        editor.setPlaceholderText('输入币种（如 BTC、PEPE），默认 USDT 永续')
+        editor.installEventFilter(self)
         require(self.completer()).setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
         require(self.completer()).setFilterMode(Qt.MatchFlag.MatchContains)
         require(self.completer()).setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
         self.setMaxVisibleItems(12)
         self.activated.connect(lambda _: self.commit())
-        require(self.lineEdit()).returnPressed.connect(self.commit)
+        editor.returnPressed.connect(self.commit)
         service.updated.connect(self.refresh_choices)
         self.refresh_choices('market')
         self.set_instrument(instrument)
 
     @staticmethod
     def label(instrument):
-        return instrument.removesuffix('-USDT-SWAP') + '/USDT'
+        return instrument.removesuffix('-USDT-SWAP')
+
+    def eventFilter(self, a0, a1):
+        if a0 is self.lineEdit() and a1 is not None and a1.type() == QEvent.Type.FocusIn:
+            # 点击聚焦时自动全选当前币种名，直接键入新币名即可替换。
+            QTimer.singleShot(0, require(self.lineEdit()).selectAll)
+        return super().eventFilter(a0, a1)
 
     def refresh_choices(self, kind):
         if kind not in ('market', 'settings', 'selection', 'environment'):
@@ -58,14 +66,11 @@ class InstrumentSelector(QComboBox):
             self.setCurrentIndex(self.findData(instrument))
             self.setEditText(self.label(instrument))
             require(self.lineEdit()).setCursorPosition(0)
-        self.setToolTip(f'{instrument} · OKX USDT 永续\n下拉选择或输入币名搜索，回车确认')
+        self.setToolTip(f'{instrument} · OKX USDT 永续\n下拉选择或直接输入币名（默认 USDT 永续），回车确认')
 
     def commit(self):
-        value = self.currentText().strip().upper().replace('/', '')
-        if value and not value.endswith(('USDT', '-USDT-SWAP')):
-            value += 'USDT'
         try:
-            instrument = instrument_id(value)
+            instrument = instrument_id(self.currentText())
         except ValueError:
             self.set_instrument(self.instrument)
             return

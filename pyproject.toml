@@ -1,6 +1,6 @@
 [project]
 name = "coinpilot-ai"
-version = "0.2.4"
+version = "0.2.7"
 description = "CoinPilot AI · 币航 — 集桌面盯盘、交易辅助与 AI 复盘于一体的 AI 加密交易工作台"
 readme = "README.md"
 requires-python = ">=3.13,<3.14"
@@ -13,8 +13,16 @@ Repository = "https://github.com/kumuweifengchun-sudo/CoinPilot-AI"
 dev = [
     "basedpyright>=1.40,<2",
     "pytest>=8,<10",
+    {include-group = "server"},
 ]
 build = ["pyinstaller>=6.11,<7"]
+server = [
+    "fastapi>=0.115,<1",
+    "httpx>=0.28,<1",
+    "psycopg-pool>=3.2,<4",
+    "psycopg[binary]>=3.2,<4",
+    "uvicorn[standard]>=0.32,<1",
+]
 
 [tool.uv]
 default-groups = []

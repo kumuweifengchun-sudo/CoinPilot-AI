@@ -11,11 +11,7 @@ from coinpilot_ai.indicators.runtime.engine import evaluate
 from coinpilot_ai.indicators.script.compiler import compile_source
 from coinpilot_ai.indicators.store import IndicatorLibrary
 from coinpilot_ai.market.buffer import CandleBuffer
-from coinpilot_ai.market.indicators import IndicatorRegistry
 from coinpilot_ai.research.backtest import run_backtest
-from coinpilot_ai.research.scanner import indicator_match
-from coinpilot_ai.research.replay import ReplaySession
-from coinpilot_ai.trading.alerts import AlertEngine, validate_rule
 from coinpilot_ai.trading.dialogs import IndicatorConditionDialog
 
 SOURCE = '''//@version=6
@@ -76,34 +72,14 @@ def test_library_versions_references_restart_and_corruption(tmp_path: Path) -> N
         store.close()
 
 
-def test_custom_boolean_alert_and_scanner_use_confirmed_current_values() -> None:
+def test_custom_boolean_condition_validation() -> None:
     catalog, instance = catalog_instance()
     condition = {"metric": "indicator", "bar": "1m", "indicator": spec_record(instance), "line": "buy", "op": "is_true"}
-    rule = validate_rule({"name": "signal", "instrument": "BTC-USDT-SWAP", "mode": "all", "conditions": [condition],
-                          "cooldown": 0}, catalog=catalog)
-    engine = AlertEngine(catalog=catalog)
-    rows = candles()
-    pair = "BTC-USDT-SWAP", "1m"
-    def check(count: int):
-        now = rows[count-1][0]/1000+60
-        return engine.evaluate("rule", rule, {"price": "110", "source": "okx", "time": now}, [],
-                               {pair: rows[:count]}, now)
-    assert check(2) is None  # false 建立基线
-    assert check(3) is not None
-    assert check(3) is None
-    assert check(4) is None
-    assert check(5) is not None
-    registry = IndicatorRegistry(catalog=catalog)
-    assert indicator_match(rows[:2], condition, registry.get, pair, catalog=catalog) is False
-    assert indicator_match(rows[:3], condition, registry.get, pair, catalog=catalog) is True
-    unconfirmed = list(rows[2]); unconfirmed[8] = 0
-    assert indicator_match(CandleBuffer([*rows[:2], unconfirmed]), condition, registry.get, pair, catalog=catalog) is False
+    validate_condition(condition, catalog)
     assert compare_values("is_true", None, None) is None
     assert compare_values("is_false", None, False) is True
     with pytest.raises(ValueError, match="布尔输出"):
         validate_condition(dict(condition, op="above", threshold=0), catalog)
-    now = rows[4][0]/1000+10000
-    assert engine.evaluate("rule", rule, {"price": "110", "source": "okx", "time": now}, [], {pair: rows[:5]}, now) is None
 
 
 def test_custom_backtest_executes_after_signal_and_does_not_read_future() -> None:
@@ -118,26 +94,6 @@ def test_custom_backtest_executes_after_signal_and_does_not_read_future() -> Non
     after = evaluate(instance, rows, bar="1m", catalog=catalog)
     assert list(before.outputs["buy"]) == list(after.outputs["buy"][:3])
     assert not run_backtest(rows[:3], strategy, spec, catalog=catalog)["trades"]
-
-
-def test_custom_replay_signals_stay_before_cursor_and_in_replay_scope(tmp_path: Path) -> None:
-    catalog, instance = catalog_instance()
-    store = Store(tmp_path / "replay.sqlite3")
-    rule = {"name": "signal", "instrument": "BTC-USDT-SWAP", "mode": "all", "cooldown": 0,
-            "conditions": [{"metric": "indicator", "bar": "1m", "indicator": spec_record(instance), "line": "buy", "op": "is_true"}]}
-    session = ReplaySession(store, {}, "BTC-USDT-SWAP", "1m", candles(), catalog=catalog)
-    try:
-        assert not session.evaluate_rules([("r", rule)])
-        assert session.step() and not session.evaluate_rules([("r", rule)])
-        assert session.step()
-        events = session.evaluate_rules([("r", rule)])
-        assert len(events) == 1 and events[0]["source"] == "replay"
-        assert max(session.alert_engine.indicator_registry.items.values(), key=lambda stream: len(stream.rows)).rows[-1][0] == session.visible()[-1][0]
-        assert len(store.list("replay_alert", session.scope)) == 1
-        assert not store.list("event", "demo:test")
-    finally:
-        session.close()
-        store.close()
 
 
 def test_condition_dialog_reads_custom_inputs_boolean_outputs_and_pinned_revision(app: QApplication) -> None:

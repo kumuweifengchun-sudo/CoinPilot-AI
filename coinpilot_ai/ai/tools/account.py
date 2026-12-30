@@ -23,9 +23,10 @@ class AccountTools:
 
     def _result(self, data: dict[str, JsonValue]) -> ToolResult:
         now = time.time()
-        stamp = float(self.service.account.get("time", 0))
+        raw_stamp = self.service.account.get("time", 0)
+        stamp = float(raw_stamp) if isinstance(raw_stamp, (int, float, str)) and not isinstance(raw_stamp, bool) else 0.0
         fresh = 0 <= now - stamp <= 20
-        return ToolResult(bool(stamp), now, "coinpilot_paper" if self.service.environment == "paper" else "okx",
+        return ToolResult(bool(stamp), now, "okx",
                           "live" if fresh else "stale" if stamp else "missing",
                           () if fresh else ("账户数据过期或未连接",), data)
 

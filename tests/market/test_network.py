@@ -3,9 +3,12 @@ from decimal import Decimal
 import pytest
 from PyQt6.QtCore import QBuffer, QIODevice
 from PyQt6.QtGui import QColor, QImage
-from PyQt6.QtNetwork import QNetworkReply, QNetworkRequest
+from PyQt6.QtNetwork import QNetworkReply
 
-from coinpilot_ai.market.client import MarketClient, parse_price
+from coinpilot_ai.market.client import MarketClient
+from coinpilot_ai.market.providers import parse_provider_price
+
+OKX_TICKER = b'{"code":"0","data":[{"instId":"BTC-USDT-SWAP","instType":"SWAP","last":"123.456","ts":"1700000000000"}]}'
 
 
 class Signal:
@@ -44,7 +47,7 @@ class Reply:
     def deleteLater(self):
         self.deleted = True
 
-    def complete(self, data=b'{"symbol":"BTCUSDT","price":"123.456"}', status=200, error=None):
+    def complete(self, data=OKX_TICKER, status=200, error=None):
         self.data, self.status = data, status
         self.network_error = error or QNetworkReply.NetworkError.NoError
         self.finished.emit()
@@ -70,7 +73,7 @@ class Manager:
 
 @pytest.fixture
 def client(app, tmp_path):
-    instance = MarketClient(tmp_path, manager=Manager(), source="binance", streaming=False)
+    instance = MarketClient(tmp_path, manager=Manager(), source="okx", streaming=False)
     yield instance
     instance.close()
 
@@ -82,30 +85,39 @@ def test_pending_requests_deduplicate_and_release(client):
     client.refresh_prices(["BTCUSDT"])
     assert len(client.manager.requests) == 1
     assert client.manager.requests[0].transferTimeout() == 3000
+    assert "www.okx.com" in client.manager.requests[0].url().toString()
     client.manager.replies[0].complete()
-    assert results == [("BTCUSDT", Decimal("123.456"), "", "binance")]
+    assert results == [("BTCUSDT", Decimal("123.456"), "", "okx")]
     assert not client.pending
     client.refresh_prices(["BTCUSDT"])
     assert len(client.manager.requests) == 2
 
 
-@pytest.mark.parametrize("data", [b"{}", b"[]", b"null", b"bad", b'{"price":"NaN"}',
-                                      b'{"price":"-3"}', b'{"price":0}', b'{"price":"1e1000"}'])
+@pytest.mark.parametrize("data", [
+    b"{}", b"[]", b"null", b"bad",
+    b'{"code":"0","data":[{"instId":"BTC-USDT-SWAP","instType":"SWAP","last":"NaN"}]}',
+    b'{"code":"0","data":[{"instId":"BTC-USDT-SWAP","instType":"SWAP","last":"-3"}]}',
+    b'{"code":"0","data":[{"instId":"BTC-USDT-SWAP","instType":"SWAP","last":"0"}]}',
+    b'{"code":"0","data":[{"instId":"BTC-USDT-SWAP","instType":"SWAP","last":"1e1000"}]}',
+])
 def test_invalid_response(data):
     with pytest.raises(ValueError):
-        parse_price(data)
+        parse_provider_price("okx", "BTCUSDT", data)
 
 
-@pytest.mark.parametrize("status,error", [(400, None), (500, None),
+@pytest.mark.parametrize("status,error", [
+    (400, None),
+    (500, None),
     (None, QNetworkReply.NetworkError.TimeoutError),
-    (None, QNetworkReply.NetworkError.HostNotFoundError)])
+    (None, QNetworkReply.NetworkError.HostNotFoundError),
+])
 def test_failure_emits_chinese_status(client, status, error):
     results = []
     client.price_ready.connect(lambda *args: results.append(args))
     client.refresh_prices(["BTCUSDT"])
     client.manager.replies[-1].complete(status=status, error=error)
     assert results[-1][1] is None
-    assert results[-1][2] in ("Binance：交易对无效", "Binance：网络请求失败")
+    assert results[-1][2] in ("OKX：交易对无效", "OKX：网络请求失败")
     assert not client.pending
 
 
@@ -117,12 +129,18 @@ def test_old_reply_cannot_replace_new_request(client):
     client.cancel("price")
     client.refresh_prices(["BTCUSDT"])
     new = client.manager.replies[-1]
-    old.complete(b'{"price":"1"}')
+    old.complete(b'{"code":"0","data":[{"instId":"BTC-USDT-SWAP","instType":"SWAP","last":"1"}]}')
     assert results == []
     assert client.pending[("price", "BTCUSDT")] is new
-    new.complete(b'{"symbol":"BTCUSDT","price":"2"}')
+    new.complete(b'{"code":"0","data":[{"instId":"BTC-USDT-SWAP","instType":"SWAP","last":"2"}]}')
     assert results[0][1] == Decimal("2")
     assert old.aborted and old.deleted
+
+
+def test_removed_sources_rejected_by_client(client):
+    for removed in ("binance", "bybit"):
+        with pytest.raises(ValueError, match="不支持"):
+            client.set_source(removed)
 
 
 def png_bytes():
@@ -176,79 +194,30 @@ def test_shutdown_aborts_all_and_ignores_late_results(client):
     assert len(client.manager.requests) == count
 
 
-def test_auto_fallback_deduplicates_full_chain_and_reports_actual_source(client):
+def test_auto_mode_uses_okx_and_reports_failure_for_retry(client):
     client.set_source("auto")
     results = []
     client.price_ready.connect(lambda *args: results.append(args))
     client.refresh_prices(["BTCUSDT"])
-    client.manager.replies[0].complete(error=QNetworkReply.NetworkError.TimeoutError)
-    assert "www.okx.com" in client.manager.requests[1].url().toString()
-    client.refresh_prices(["BTCUSDT"])
-    assert len(client.manager.requests) == 2
-    assert results == []
-    client.manager.replies[1].complete(b'{"code":"51001","data":[]}')
-    assert "category=linear" in client.manager.requests[2].url().toString()
-    client.manager.replies[2].complete(b'{"retCode":0,"result":{"category":"linear","list":[{"symbol":"BTCUSDT","lastPrice":"99"}]}}')
-    assert results == [("BTCUSDT", Decimal("99"), "", "bybit")]
-    assert not client.pending and not client.price_jobs
-    client.refresh_prices(["BTCUSDT"])
-    assert "api.binance.com" in client.manager.requests[-1].url().toString()
-
-
-def test_all_sources_fail_once_then_next_cycle_can_retry(client):
-    client.set_source("auto")
-    results = []
-    client.price_ready.connect(lambda *args: results.append(args))
-    client.refresh_prices(["BTCUSDT"])
-    for i in range(3):
-        client.manager.replies[i].complete(status=503)
+    assert "www.okx.com" in client.manager.requests[0].url().toString()
+    client.manager.replies[0].complete(status=503)
     assert len(results) == 1
     assert results[0][1] is None and results[0][3] == ""
-    assert all(name in results[0][2] for name in ("Binance", "OKX", "Bybit"))
+    assert "OKX" in results[0][2]
     assert not client.price_jobs
     client.refresh_prices(["BTCUSDT"])
-    assert len(client.manager.requests) == 4
-
-
-def test_manual_source_change_cancels_fallback_and_ignores_late_reply(client):
-    client.set_source("auto")
-    results = []
-    client.price_ready.connect(lambda *args: results.append(args))
-    client.refresh_prices(["BTCUSDT"])
-    client.manager.replies[0].complete(status=503)
-    old = client.manager.replies[1]
-    client.set_source("bybit")
-    assert old.aborted and not client.price_jobs
-    client.refresh_prices(["BTCUSDT"])
-    old.complete(b'{"code":"0","data":[{"instId":"BTC-USDT-SWAP","instType":"SWAP","last":"88"}]}')
-    assert results == []
-    client.manager.replies[2].complete(status=500)
-    assert len(client.manager.requests) == 3  # 固定模式不会访问其他源。
-    assert len(results) == 1 and "Bybit" in results[0][2]
-
-
-def test_auto_jobs_are_independent_per_symbol(client):
-    client.set_source("auto")
-    results = []
-    client.price_ready.connect(lambda *args: results.append(args))
-    client.refresh_prices(["BTCUSDT", "ETHUSDT"])
-    client.manager.replies[0].complete(status=429)
-    client.manager.replies[1].complete(b'{"symbol":"ETHUSDT","price":"2000"}')
-    client.manager.replies[2].complete(b'{"code":"0","data":[{"instId":"BTC-USDT-SWAP","instType":"SWAP","last":"88"}]}')
-    assert [(row[0], row[3]) for row in results] == [("ETHUSDT", "binance"), ("BTCUSDT", "okx")]
+    assert len(client.manager.requests) == 2
 
 
 def test_proxy_change_cancels_both_request_types_and_ignores_old_results(client):
     from PyQt6.QtNetwork import QNetworkProxy
-    assert client.manager.proxy.type() == QNetworkProxy.ProxyType.Socks5Proxy
-    assert client.manager.proxy.hostName() == "127.0.0.1"
-    assert client.manager.proxy.port() == 7897
+    assert client.manager.proxy.type() == QNetworkProxy.ProxyType.NoProxy
     results = []
     client.price_ready.connect(lambda *args: results.append(args))
     client.refresh_prices(["BTCUSDT"])
     client.reload_icons(["BTCUSDT"])
     old = client.manager.replies.copy()
-    client.set_proxy({"proxy_type": "http", "proxy_host": "localhost", "proxy_port": 8080})
+    client.set_proxy({"proxy_enabled": True, "proxy_type": "http", "proxy_host": "localhost", "proxy_port": 8080})
     assert all(reply.aborted for reply in old)
     assert not client.pending and not client.price_jobs
     assert client.manager.proxy.type() == QNetworkProxy.ProxyType.HttpProxy
@@ -258,15 +227,25 @@ def test_proxy_change_cancels_both_request_types_and_ignores_old_results(client)
         reply.complete()
     assert not results
     client.manager.replies[-1].complete()
-    assert len(results) == 1
-    client.set_proxy({"proxy_enabled": False})
-    assert client.manager.proxy.type() == QNetworkProxy.ProxyType.NoProxy
+    assert results == [("BTCUSDT", Decimal("123.456"), "", "okx")]
 
 
-def test_real_qt_manager_applies_proxy(app, tmp_path):
-    from PyQt6.QtNetwork import QNetworkProxy
-    client = MarketClient(tmp_path)
-    assert client.manager.proxy().type() == QNetworkProxy.ProxyType.Socks5Proxy
-    client.set_proxy({"proxy_enabled": False})
-    assert client.manager.proxy().type() == QNetworkProxy.ProxyType.NoProxy
-    client.close()
+def test_icons_prefer_cloud_relay_when_configured(client):
+    class _Relay:
+        configured = True
+
+        def icon_target(self, base):
+            return f"https://cloud.example.invalid/api/v1/assets/icon/{base}", {
+                "Accept": "image/png",
+                "Authorization": "Bearer icon-token",
+            }
+
+    client.set_cloud_relay(_Relay())
+    icons = []
+    client.icon_ready.connect(lambda *args: icons.append(args))
+    client.reload_icons(["BTCUSDT"])
+    req = client.manager.requests[-1]
+    assert req.url().toString() == "https://cloud.example.invalid/api/v1/assets/icon/BTC"
+    assert bytes(req.rawHeader(b"Authorization")) == b"Bearer icon-token"
+    client.manager.replies[-1].complete(png_bytes())
+    assert len(icons) == 1

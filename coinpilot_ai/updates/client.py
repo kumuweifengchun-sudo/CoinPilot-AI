@@ -12,6 +12,7 @@ from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkProxy, QNetworkReply,
 
 from coinpilot_ai.ui.qt import require
 from coinpilot_ai.core.version import VERSION
+from .cache import cleanup_update_cache
 
 REPOSITORY = "kumuweifengchun-sudo/CoinPilot-AI"
 RELEASE_API = f"https://api.github.com/repos/{REPOSITORY}/releases/latest"
@@ -35,6 +36,7 @@ class Release:
     checksum_url: str
     size: int
     notes: str
+    tag: str = ""
 
 
 def parse_release(payload, current=VERSION):
@@ -67,7 +69,7 @@ def parse_release(payload, current=VERSION):
         raise ValueError("安装包大小无效或超过 512 MB")
     notes = payload.get("body") or "此版本未提供更新说明。"
     return Release(version, filename, selected[filename]["browser_download_url"],
-                   selected[filename+".sha256"]["browser_download_url"], size, str(notes)[:20000])
+                   selected[filename+".sha256"]["browser_download_url"], size, str(notes)[:20000], tag=tag)
 
 
 def parse_checksum(raw, filename):
@@ -97,10 +99,12 @@ class UpdateClient(QObject):
     available = pyqtSignal(object)
     progress = pyqtSignal(int, int)
 
-    def __init__(self, cache_dir, config, parent=None, *, manager=None, current=VERSION):
+    def __init__(self, cache_dir, config, parent=None, *, manager=None, current=VERSION, cloud_relay=None):
         super().__init__(parent)
         self.manager = manager if manager is not None else QNetworkAccessManager(self)
         self.cache_dir, self.current = Path(cache_dir), current
+        self.cloud_relay = cloud_relay
+        cleanup_update_cache(self.cache_dir, current=self.current)
         self.state, self.message = "idle", "可以检查是否有新版本。"
         self.release = self.downloaded = None
         self.checksum = ""
@@ -108,10 +112,27 @@ class UpdateClient(QObject):
         self.serial, self.received = 0, 0
         self.closed = False
         self.proxy_config = None
+        self._via_cloud = False
+        self._fallback_url = None
         self.timeout = QTimer(self)
         self.timeout.setSingleShot(True)
         self.timeout.timeout.connect(lambda: self._fail("更新请求超时，请检查网络后重试。"))
         self.set_proxy(config)
+
+    def set_cloud_relay(self, cloud_relay):
+        self.cloud_relay = cloud_relay
+
+    def _cloud_target(self, kind):
+        relay = self.cloud_relay
+        if relay is None or not relay.configured:
+            return None
+        if kind == "metadata":
+            return relay.update_latest_target()
+        if self.release is None:
+            return None
+        tag = self.release.tag or f"v{self.release.version}"
+        name = self.release.filename + ".sha256" if kind == "checksum" else self.release.filename
+        return relay.update_asset_target(tag, name)
 
     def _state(self, state, message):
         self.state, self.message = state, message
@@ -137,7 +158,12 @@ class UpdateClient(QObject):
             return
         self.release = self.downloaded = None
         self._state("checking", "正在检查正式发行版…")
-        self._request(RELEASE_API, "metadata")
+        target = self._cloud_target("metadata")
+        if target is not None:
+            url, headers = target
+            self._request(url, "metadata", via_cloud=True, headers=headers, fallback_url=RELEASE_API)
+        else:
+            self._request(RELEASE_API, "metadata")
 
     def download(self):
         if self.closed or self.reply is not None or self.release is None or self.state == "preparing":
@@ -147,24 +173,39 @@ class UpdateClient(QObject):
         self.received = 0
         self._state("downloading", "正在获取安装包校验信息…")
         self.progress.emit(0, self.release.size)
-        self._request(self.release.checksum_url, "checksum")
+        target = self._cloud_target("checksum")
+        if target is not None:
+            url, headers = target
+            self._request(url, "checksum", via_cloud=True, headers=headers, fallback_url=self.release.checksum_url)
+        else:
+            self._request(self.release.checksum_url, "checksum")
 
-    def _request(self, url, kind, redirects=0):
-        try:
-            safe = allowed_request(url, kind)
-        except ValueError:
-            safe = False
+    def _request(self, url, kind, redirects=0, *, via_cloud=False, headers=None, fallback_url=None):
+        if via_cloud:
+            relay = self.cloud_relay
+            prefix = (relay.base_url.rstrip("/") + "/api/v1/updates/") if relay is not None else ""
+            safe = bool(redirects == 0 and prefix and url.startswith(prefix))
+        else:
+            try:
+                safe = allowed_request(url, kind)
+            except ValueError:
+                safe = False
         if not safe or redirects > 5:
             self._fail("更新下载地址不受信任或重定向次数过多。")
             return
         self.serial += 1
         serial = self.serial
         self.kind, self.redirects, self.buffer = kind, redirects, bytearray()
+        self._via_cloud = bool(via_cloud)
+        self._fallback_url = fallback_url if via_cloud else None
         request = QNetworkRequest(QUrl(url))
         request.setAttribute(QNetworkRequest.Attribute.RedirectPolicyAttribute, QNetworkRequest.RedirectPolicy.ManualRedirectPolicy)
         request.setTransferTimeout(30000 if kind == "installer" else 15000)
         request.setRawHeader(b"User-Agent", f"CoinPilotAI/{self.current}".encode("ascii"))
         request.setRawHeader(b"Accept", b"application/vnd.github+json" if kind == "metadata" else b"application/octet-stream")
+        if via_cloud and headers:
+            for key, value in headers.items():
+                request.setRawHeader(str(key).encode("ascii"), str(value).encode("ascii"))
         reply = self.reply = require(self.manager.get(request))
         reply.setReadBufferSize(256*1024)
         reply.readyRead.connect(lambda: self._read(reply, serial))
@@ -208,10 +249,26 @@ class UpdateClient(QObject):
         status = reply.attribute(QNetworkRequest.Attribute.HttpStatusCodeAttribute) or 0
         redirect = reply.attribute(QNetworkRequest.Attribute.RedirectionTargetAttribute)
         network_error = reply.error() != QNetworkReply.NetworkError.NoError
+        via_cloud, fallback_url = self._via_cloud, self._fallback_url
+        self._via_cloud = False
+        self._fallback_url = None
         self.reply = None
         self.timeout.stop()
         reply.deleteLater()
-        if status in (301, 302, 303, 307, 308) and redirect is not None:
+        if via_cloud:
+            if status != 200 or network_error or redirect is not None:
+                if fallback_url:
+                    if self.kind == "installer" and self.file is not None and self.release is not None:
+                        self.received = 0
+                        self.file.seek(0)
+                        self.file.truncate(0)
+                        self.hasher = hashlib.sha256()
+                        self.progress.emit(0, self.release.size)
+                    self._request(fallback_url, self.kind, via_cloud=False)
+                    return
+                self._fail("云端更新中转失败，且无可用直连地址。")
+                return
+        elif status in (301, 302, 303, 307, 308) and redirect is not None:
             self._request(reply.url().resolved(redirect).toString(), self.kind, self.redirects+1)
             return
         if network_error or status != 200:
@@ -232,13 +289,19 @@ class UpdateClient(QObject):
                 if self.release is None:
                     raise ValueError("发行版信息缺失，请重新检查更新。")
                 self.checksum = parse_checksum(bytes(self.buffer), self.release.filename)
+                cleanup_update_cache(self.cache_dir)
                 self.cache_dir.mkdir(parents=True, exist_ok=True)
                 folder = Path(tempfile.mkdtemp(prefix="release-", dir=self.cache_dir))
                 self.part = folder/(self.release.filename+".part")
                 self.file = self.part.open("xb")
                 self.hasher = hashlib.sha256()
                 self._state("downloading", "正在后台下载安装包，可继续使用程序。")
-                self._request(self.release.url, "installer")
+                target = self._cloud_target("installer")
+                if target is not None:
+                    url, headers = target
+                    self._request(url, "installer", via_cloud=True, headers=headers, fallback_url=self.release.url)
+                else:
+                    self._request(self.release.url, "installer")
             else:
                 if self.file is None or self.release is None or self.part is None:
                     raise ValueError("下载任务状态不完整，请重新下载。")
@@ -257,6 +320,8 @@ class UpdateClient(QObject):
     def _abort(self):
         self.serial += 1
         self.timeout.stop()
+        self._via_cloud = False
+        self._fallback_url = None
         reply, self.reply = self.reply, None
         if reply is not None:
             reply.abort()
@@ -270,6 +335,7 @@ class UpdateClient(QObject):
         if self.part is not None:
             try:
                 self.part.unlink(missing_ok=True)
+                self.part.parent.rmdir()
             except OSError:
                 pass
             self.part = None

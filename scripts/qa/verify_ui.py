@@ -24,7 +24,7 @@ def capture(output):
     from coinpilot_ai.core.config import DEFAULT_CONFIG, SettingsStore
     from coinpilot_ai.desktop.settings import SettingsDialog
     from coinpilot_ai.desktop.widget import CoinPilotWidget
-    from coinpilot_ai.ui.typography import font
+    from coinpilot_ai.ui.typography import FONT_FAMILY, font
     from coinpilot_ai.desktop.visuals import price_text_width
 
     app = create_application([])
@@ -50,7 +50,7 @@ def capture(output):
         assert dialog.proxy_host_edit.width() >= 80, "代理地址输入框应可读"
         assert not app.translator.isEmpty(), "中文 Qt 翻译未加载"
         price_font = font(12, True, latin=True)
-        assert app.inter_font_loaded and QFontInfo(price_font).family() == "Inter Variable", "应加载随包的 Inter 4.1"
+        assert app.inter_font_loaded and QFontInfo(price_font).family() == FONT_FAMILY, "应加载随包的 HarmonyOS Sans SC"
         price_metrics = QFontMetricsF(price_font, widget)
         digit_widths = [price_text_width(f"{digit}{digit},{digit}{digit}{digit}.{digit}{digit}", price_metrics) for digit in range(10)]
         assert max(digit_widths) - min(digit_widths) < 0.01, "价格数字列宽应一致"

@@ -18,6 +18,7 @@ from PyQt6.QtWidgets import QWidget
 
 from coinpilot_ai.updates import client as updater
 from coinpilot_ai.updates import ui as update_ui
+from coinpilot_ai.updates.cache import cleanup_update_cache
 from coinpilot_ai.core.config import DEFAULT_CONFIG, SettingsStore, validate_config
 from coinpilot_ai.updates.client import Release, UpdateClient, parse_checksum, parse_release, version_key
 
@@ -164,6 +165,22 @@ def test_real_qt_streaming_checksum_and_trusted_redirect(app, release_server):
     assert all("Authorization" not in headers for _, headers in seen)
 
 
+def test_repeated_download_replaces_previous_cache_without_deleting_ready_package(app, release_server):
+    client, _, _, binary, _ = release_server
+    check_available(app, client)
+    client.download()
+    wait_for(app, lambda: client.state == "ready")
+    previous = client.downloaded
+    assert previous is not None
+    client.download()
+    wait_for(app, lambda: client.state == "ready")
+    assert not previous.parent.exists()
+    assert client.downloaded is not None and client.downloaded.read_bytes() == binary
+    assert list(client.cache_dir.iterdir()) == [client.downloaded.parent]
+    client.close()
+    assert client.downloaded.read_bytes() == binary  # 退出并交接安装时仍需使用此包。
+
+
 @pytest.mark.parametrize("failure", ["checksum", "short", "large", "redirect", "network"])
 def test_failed_download_cannot_become_installable(app, release_server, failure):
     client, state, _, binary, _ = release_server
@@ -183,6 +200,7 @@ def test_failed_download_cannot_become_installable(app, release_server, failure)
     assert client.downloaded is None and client.file is None
     assert not list(client.cache_dir.rglob("*.part"))
     assert "do not display" not in client.message
+    assert not list(client.cache_dir.iterdir())
 
 
 @pytest.mark.parametrize("action", ["cancel", "proxy", "close", "timeout"])
@@ -204,6 +222,7 @@ def test_inflight_cancel_proxy_close_and_timeout_ignore_late_callbacks(app, rele
     QTest.qWait(150)
     assert client.downloaded is None and client.reply is None and client.file is None
     assert not list(client.cache_dir.rglob("*.part"))
+    assert not list(client.cache_dir.iterdir())
 
 
 def test_rate_limit_and_retry(app, release_server):
@@ -330,7 +349,10 @@ def test_install_waits_for_verified_helper_before_exit(app, tmp_path, monkeypatc
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows 安装交接助手")
 def test_real_helper_locks_verified_file_and_waits_without_installing(tmp_path):
-    installer = tmp_path/"离线 测试.exe"
+    cache = tmp_path/"离线 更新"
+    folder = cache/"release-test"
+    folder.mkdir(parents=True)
+    installer = folder/"CoinPilotAI-Setup-0.2.0-x64.exe"
     installer.write_bytes(b"not an executable; must never be launched")
     digest = hashlib.sha256(installer.read_bytes()).hexdigest()
     process, ready, error = update_ui.launch_installer_helper(installer, digest, tmp_path)
@@ -340,9 +362,130 @@ def test_real_helper_locks_verified_file_and_waits_without_installing(tmp_path):
             time.sleep(.02)
         assert ready.exists() and not error.exists()
         assert process.poll() is None  # 当前测试进程仍运行，助手不得执行安装文件。
+        cleanup_update_cache(cache)
+        assert installer.exists() and ready.exists()  # 活跃助手及交接文件受到保护。
         with pytest.raises(PermissionError):
             installer.write_bytes(b"tampered")
     finally:
         if process.poll() is None:
             process.terminate()
         process.wait(timeout=5)
+    cleanup_update_cache(cache)
+    assert not folder.exists()
+
+
+@pytest.mark.parametrize("cloud_mode", ["ok", "error_fallback", "redirect_fallback", "tampered"])
+def test_cloud_relay_update_fallback_and_integrity(app, tmp_path, cloud_mode):
+    binary = b"MZ" + b"cloud-update-test" * 5000
+    payload = release_payload(body=binary)
+    filename = payload["assets"][0]["name"]
+    checksum_name = filename + ".sha256"
+    checksum = hashlib.sha256(binary).hexdigest()
+    cloud_base = "https://cloud.example.invalid"
+    cloud_token = "cloud-secret-token"
+    seen: list[tuple[str, str | None]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append((self.path, self.headers.get("Authorization")))
+            if self.path.startswith("/cloud/"):
+                if cloud_mode == "error_fallback":
+                    self.send_response(502)
+                    self.end_headers()
+                    return
+                if cloud_mode == "redirect_fallback":
+                    self.send_response(302)
+                    self.send_header("Location", "https://evil.invalid/leak")
+                    self.end_headers()
+                    return
+                if self.path == "/cloud/latest":
+                    data = json.dumps(payload).encode()
+                elif self.path == "/cloud/sha":
+                    data = f"{checksum}  {filename}\n".encode()
+                else:
+                    data = (b"XX" + binary[2:]) if cloud_mode == "tampered" else binary
+            elif self.path == "/direct/release":
+                data = json.dumps(payload).encode()
+            elif self.path == "/direct/sha":
+                data = f"{checksum}  {filename}\n".encode()
+            elif self.path == "/direct/download":
+                self.send_response(302)
+                self.send_header("Location", "https://release-assets.githubusercontent.com/direct-bin")
+                self.end_headers()
+                return
+            elif self.path == "/direct/binary":
+                data = binary
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, format, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+
+    from urllib.parse import urlencode
+    routes = {
+        f"{cloud_base}/api/v1/updates/latest": "/cloud/latest",
+        f"{cloud_base}/api/v1/updates/asset?" + urlencode({"tag": "v0.2.0", "name": checksum_name}): "/cloud/sha",
+        f"{cloud_base}/api/v1/updates/asset?" + urlencode({"tag": "v0.2.0", "name": filename}): "/cloud/binary",
+        updater.RELEASE_API: "/direct/release",
+        payload["assets"][1]["browser_download_url"]: "/direct/sha",
+        payload["assets"][0]["browser_download_url"]: "/direct/download",
+        "https://release-assets.githubusercontent.com/direct-bin": "/direct/binary",
+    }
+
+    class LocalManager(QNetworkAccessManager):
+        def get(self, request, data=None):
+            req = QNetworkRequest(request)
+            req.setUrl(QUrl(f"http://127.0.0.1:{server.server_port}" + routes[req.url().toString()]))
+            return super().get(req) if data is None else super().get(req, data)
+
+    class StubRelay:
+        configured = True
+        base_url = cloud_base
+
+        def update_latest_target(self):
+            return f"{cloud_base}/api/v1/updates/latest", {"Accept": "application/json", "Authorization": f"Bearer {cloud_token}"}
+
+        def update_asset_target(self, tag, name):
+            return (
+                f"{cloud_base}/api/v1/updates/asset?" + urlencode({"tag": tag, "name": name}),
+                {"Accept": "application/octet-stream", "Authorization": f"Bearer {cloud_token}"},
+            )
+
+    manager = LocalManager()
+    client = UpdateClient(tmp_path / "updates", {"proxy_enabled": False}, manager=manager, current="0.1.0", cloud_relay=StubRelay())
+    try:
+        check_available(app, client)
+        client.download()
+        if cloud_mode == "tampered":
+            wait_for(app, lambda: client.state == "error")
+            assert client.downloaded is None and not list(client.cache_dir.rglob("*.part"))
+            return
+        wait_for(app, lambda: client.state == "ready")
+        assert client.downloaded is not None and client.downloaded.read_bytes() == binary
+        assert client.checksum == checksum
+        cloud_reqs = [entry for entry in seen if entry[0].startswith("/cloud/")]
+        direct_reqs = [entry for entry in seen if entry[0].startswith("/direct/")]
+        assert cloud_reqs and all(auth == f"Bearer {cloud_token}" for _, auth in cloud_reqs)
+        if cloud_mode == "ok":
+            assert not direct_reqs
+        else:
+            # 云端失败/异常重定向回退直连 GitHub 时，绝不能泄露云端 Token
+            assert direct_reqs and all(auth is None for _, auth in direct_reqs)
+    finally:
+        client.close()
+        client.deleteLater()
+        manager.deleteLater()
+        app.processEvents()
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=2)

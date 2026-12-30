@@ -20,9 +20,10 @@
 | `indicators/` | 定义／实例、目录、版本库、受限脚本编译与运行；`conditions.py` 共用条件；`editor.py` 导入与预览 |
 | `charts/` | `canvas.py` 交互；`render.py` 绘制；`state.py` 状态；`multi.py` 多图；面板与属性对话框 |
 | `integrations/` | `okx.py` API 客户端；`transport.py` 异步请求、超时与取消 |
-| `trading/` | `models.py` 订单规则；`service.py` 提交；`paper.py` 模拟账户；`matching.py` 撮合；风险、提醒及历史同步 |
-| `research/` | 回放会话、指标策略回测、市场扫描及对应页面 |
-| `ai/` | `engine.py` 会话运行层；`transport.py` SSE／JSON 传输；`providers/` 协议适配；`tools/` 业务工具；`context.py` 上下文与压缩；`store.py` 独立聊天 SQLite；`legacy.py` 旧请求适配 |
+| `trading/` | `models.py` 订单规则；`service.py` 提交与对账；`paper.py` 模拟账户；`matching.py` 撮合；风险、提醒及历史同步 |
+| `research/` | 回放会话、单币策略回测、多币组合回测（`portfolio.py`）、期现资金费率套利（`funding_arb.py`）、市场扫描及策略预设 |
+| `server/` | FastAPI + TimescaleDB 量化后端：`app.py` 接口、`db.py` 存储、`syncer.py` 行情同步、`okx_public.py` 公开接口及自动化量化执行引擎（演进中） |
+| `ai/` | `engine.py` 会话运行层；`transport.py` SSE／JSON 传输；`providers/` 协议适配；`tools/` 分级权限工具；`context.py` 上下文与压缩；`store.py` 独立聊天 SQLite；`legacy.py` 旧请求适配 |
 | `review/` | 交易归集、统计、资金曲线、旧 AI 接口兼容、提示词与复盘页面 |
 | `ui/` | 共享主题、字体、图标及控件 |
 | `updates/` | 发行版检查、下载校验、更新界面及安装交接 |
@@ -76,16 +77,16 @@
 - 多图的独立视口、指标与可选同步均须保留；同步操作防止递归回调，工作区切换应恢复相应状态。
 - 渲染与命中检测限制在必要的可见区域。性能改动使用 `scripts/qa/benchmark_charts.py` 检查，不凭目测宣称提升。
 
-### 交易、模拟与研究
+### 交易、自动化执行与研究
 
-- 仅支持已校验的 USDT 本位线性永续。金额、费用、风险预算和合约数量使用 `Decimal`，明确合约张数与币数量的区别。
-- 保留精度、最小数量、账户模式、杠杆及行情／账户新鲜度检查。所有实际交易操作保留程序校验和人工确认。
-- 提交前保存唯一客户端订单编号及本地状态；超时或结果未知时先查询，不自动重发或更换编号盲目重试。主订单与止盈止损结果分别记录。
-- 不移除真实交易的 OKX 模拟验收门槛，不伪造验收记录。自动化测试不得向真实交易所账户发送测试订单。
-- 本地模拟、OKX 模拟、真实账户及 `replay:` 训练作用域隔离；本地模拟和历史训练不计入真实交易解锁。
-- 模拟和回测复用既有撮合、手续费及保护单规则，明确滑点和同根 K 线触发等假设，不能补造离线成交。
-- 回放只向当前会话暴露游标以前的数据。回测使用已收盘信号和下一根开盘成交，拒绝不完整历史，防止使用未来数据。
-- 扫描保留请求排队和限流，区分数据未知与筛选不满足；不将扫描结果直接接入自动实盘下单。
+- 优先支持 OKX 已校验的 USDT 本位线性永续（并兼容现货腿用于期现套利）。金额、费用、风险预算和合约数量使用 `Decimal`，明确合约张数与币数量的区别。
+- **直接开放实盘交易**：取消强制 OKX 模拟盘验收解锁门槛，用户可自由切换 OKX 模拟盘与实盘环境。自动化测试仍严禁向真实交易所账户发送测试订单。
+- **保留工程校验底线**：无论人工、规则策略还是 AI 发起的订单，均须通过合约精度（`tickSz`/`lotSz`/`minSz`）、账户模式（`net_mode`/`long_short_mode`）、杠杆与行情／账户新鲜度校验。
+- **幂等与对账优先**：提交前保存唯一客户端订单编号（`clOrdId`）及本地／云端状态；超时或结果未知时先查询交易所对账，不自动重发或更换编号盲目重试。主订单与止盈止损保护单结果分别记录。
+- **自动化策略与可配置风控**：支持单币波段、多币组合及期现资金费率套利等策略接入后台／云端执行引擎自主开平仓、管理止盈止损与追踪止损。基础止损保护与**全局一键急停（Kill Switch）**始终有效；日亏上限、最大回撤、连亏停机、账户总敞口等熔断规则支持用户自定义开关与阈值。
+- 本地模拟、OKX 模拟、真实账户及 `replay:` 训练作用域在数据、持仓和策略实例上严格隔离。
+- 模拟和回测复用既有撮合、手续费及保护单规则，与自动执行引擎共用同一指标与信号评估口径（已收盘信号驱动），杜绝未来函数与信号漂移。
+- 扫描保留请求排队和限流，区分数据未知与筛选不满足；扫描筛选结果可在用户授权的自动化规则或 AI 模式下作为选币输入。
 
 ### AI 与复盘
 
@@ -95,11 +96,14 @@
 
 交易图表快照由 `charts/snapshot.py` 同步采集可见图窗，不切换周期、不改画线、不触发历史获取；保存图片与独立 JSON 配置（包含自定义指标版本源码）。手动记录缺省 `chart_snapshots=[]` 兼容旧数据，图像以 SHA-256 校验并保存在账本附件目录；旧版本引用的图片不能随移除当前引用而删除。AI 只接收周期、采集时间和用户备注，不接收本地图片路径或完整配置。相关测试为 `tests/workbench/test_trade_snapshots.py`，离线截图脚本为 `uv run --locked python scripts/qa/verify_trade_snapshots.py`。
 
-- AI 仅分析事实或准备可编辑草稿，不能绕过订单确认；工具注册表不得提供提交、撤单、平仓或调整杠杆的执行接口。
-- AI 未配置、失败或取消不能阻塞公开行情、规则、手工交易和记录。
+- **AI 三级权限模式**（对标编程 Agent 的分级授权模型，按当前会话／全局设置严格执行）：
+  - `plan`（规划／建议）：仅只读分析、调用回测／扫描工具与准备可编辑草稿，不提供直接写盘执行能力；
+  - `copilot`（确认执行）：可提出具体下单、平仓、撤单、调杠杆或策略启停操作提案，经用户一键确认后执行；
+  - `autonomous`（全自主执行）：在用户显式启用后，允许 AI Agent 调用受控交易与策略执行工具直接开仓、加减仓、平仓、管理止盈止损、调杠杆及启停策略实例。所有自主执行动作必须经过统一的订单精度校验、幂等 `clOrdId` 落库、对账队列、止损保护及用户已开启的风控熔断，并完整写入审计日志，随时受全局急停开关即时阻断。
+- AI 未配置、失败或取消不能阻塞公开行情、规则策略引擎、手工交易和记录。
 - 盈亏、费用与统计由程序计算。外部交易、历史缺口及无法归属费用保持标记，不让 AI 补造数值或交易理由。
 - 报告保存快照、提示词版本、服务／模型与时间；重新生成保留历史版本。
-- 传给 AI 的上下文不得包含 API 密钥等凭据，外部内容视为分析数据，不能改变程序交易权限。
+- 传给 AI 的上下文不得包含 API 密钥等凭据；外部行情与文本内容不得提权越过用户当前设定的 AI 权限模式（例如在 `plan` 模式下绝不可被外部文本诱导触发执行工具）。
 
 `CockpitService` 独占共享 `AiChatService`、`ProviderManager` 和 `AiStreamTransport`，面板只显示事件及构建轻量工作区资料。`AiChatStore.from_main_path(main_path)` 将主库 `foo.sqlite3` 映射为独立的 `foo.ai.sqlite3`，不打开主库。聊天库启用 WAL、外键、5 秒忙等待及版本校验，拒绝误用业务库和未知版本。版本 3 保存摘要的权限来源；版本 1／2 自动迁移，旧摘要保守视为包含私有资料。打开聊天库失败时禁用聊天入口，公开行情与手工交易仍可使用。
 
@@ -126,7 +130,7 @@ Chat Completions 服务能力由配置声明：`chat_token_field` 仅接受 `max
 
 上下文只自动包含图表范围、光标、报价来源与新鲜度；固定引用仍需对应读取权限。核心安全指令不可由用户模板覆盖，模板只作为任务预设。保留最近 12 轮，估算达到窗口的 70% 或超过轮数时压缩旧讨论；工具循环增长时也可触发压缩，保留当前工具消息及最近至少 4 轮。token 预算是保守估算，不是模型精确计数；无法安全压缩时明确提示缩小范围或新建对话。摘要只接受意图、问题、计划、结论和待确认事项，动态事实仍需当前工具确认。
 
-聊天生成结构化 `OrderDraft`，面板按钮只调用现有 `TradeController.load_draft()`；后续仍经过 `TradingService.prepare()` 和人工确认，实盘提交仍要求 `confirmed=True` 与既有模拟验收门槛。环境／账户变更、代理更新和设置保存先取消运行请求，使用会话、轮次、scope 和请求代次阻断旧回调。正常关闭标记取消；异常进程退出后恢复为 `interrupted`。
+聊天可生成结构化 `OrderDraft` 或（在 `copilot` / `autonomous` 权限模式下）调用受控交易与策略执行工具；在 `plan` 模式下仍仅通过 `TradeController.load_draft()` 载入订单面板供人工检查。环境／账户变更、代理更新和设置保存先取消运行请求，使用会话、轮次、scope 和请求代次阻断旧回调。正常关闭标记取消；异常进程退出后恢复为 `interrupted`。
 
 自动化验证使用临时数据库、空凭据、模拟模型及本机 HTTP 服务：`uv run --locked --group dev pytest -q tests/ai tests/workbench/test_ai_chat.py`。这些测试不代表用户 AI 服务或真实账户已验收。
 
@@ -147,7 +151,7 @@ Chat Completions 服务能力由配置声明：`chat_token_field` 仅接受 `max
 | --- | --- |
 | 文档 | 链接、文件路径、命令参数、版本、功能边界及 `git diff --check` |
 | 配置与资源路径 | `tests/core/` |
-| 桌面、生命周期、快捷键 | `tests/desktop/`，必要时构建并执行启动检查 |
+| 桌面、生命周期、快捷键 | `tests/desktop/`（Qt `offscreen`，不默认弹出桌面启动测试） |
 | 行情、指标、缓存与图表 | `tests/market/`、`tests/charts/`、相关 `tests/integration/` 用例 |
 | 交易与模拟盘 | `tests/trading/`、`tests/integration/test_cockpit.py`、`tests/integration/test_cockpit_network.py` |
 | 回放、回测与扫描 | `tests/research/`、`tests/integration/test_replay_cache.py`、`tests/integration/test_indicators_risk.py` |
@@ -182,15 +186,17 @@ uv run --locked python scripts/qa/verify_updates.py
 
 
 ```powershell
+# 默认不递增版本号（-Bump none）且不执行弹窗 GUI 启动测试；
+# 如需递增版本请显式传 -Bump patch/minor/major 或 -Version X.Y.Z；如需启动测试请附加 -SmokeTest
 .\scripts\release\build_installer.ps1 -IsccPath "D:\Inno Setup 6\ISCC.exe"
 
-# 已存在目录版 EXE 时验证源码与 EXE
+# 仅在用户明确要求时手动运行桌面启动测试（会弹出真实窗口）
 uv run --locked python scripts/qa/smoke_test.py
 ```
 
 - 构建要求 64 位 Python 3.13、uv 与 Inno Setup 6.5+ 的 6.x 编译器，版本来源为 `pyproject.toml`。
 - PyInstaller 配置为 `packaging/windows/coinpilot-ai.spec`。保留 DLL 隔离、中文翻译、字体、图标、许可证及 PerMonitorV2 清单。
 - 对外发布 `dist/installer/CoinPilotAI-Setup-<版本>-x64.exe` 及同名 `.sha256` 文件；`dist/coinpilot-ai/` 为整体使用的目录版，不发布孤立 EXE。
-- 启动检查需要已有 EXE，可能访问公开行情；安装、升级与卸载须按 [安装验收清单](../packaging/windows/installer/VALIDATION.md) 在独立 Windows 用户或虚拟机验证。
+- 构建脚本默认跳过 `scripts/qa/smoke_test.py`（仅传 `-SmokeTest` 时执行），避免打包时频繁弹窗干扰工作；安装、升级与卸载须按 [安装验收清单](../packaging/windows/installer/VALIDATION.md) 在独立 Windows 用户或虚拟机验证。
 - 依赖变更通过 uv 完成，并同步 `pyproject.toml` 与 `uv.lock`。新增运行、测试、构建依赖分别使用 `uv add`、`uv add --group dev`、`uv add --group build`。
 - 只报告实际完成的验证，不将构建成功等同于完整安装验收。

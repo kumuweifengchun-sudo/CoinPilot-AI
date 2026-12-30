@@ -15,15 +15,19 @@ class WatchlistDelegate(QStyledItemDelegate):
         if painter is None:
             return
         painter.save()
-        rect = option.rect.adjusted(2, 2, -2, -2)
+        rect = option.rect.adjusted(2, 2, -6, -2)
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
         hover = bool(option.state & QStyle.StateFlag.State_MouseOver)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(color("surface_selected" if selected else "surface_hover" if hover else "surface")))
-        painter.drawRoundedRect(rect, 5, 5)
         if selected:
-            painter.setBrush(QColor(color("accent")))
-            painter.drawRoundedRect(QRect(rect.left(), rect.top()+10, 3, rect.height()-20), 1, 1)
+            painter.setPen(QColor(color("accent")))
+            painter.setBrush(QColor(color("surface_selected")))
+        elif hover:
+            painter.setPen(QColor(color("border_strong")))
+            painter.setBrush(QColor(color("surface_hover")))
+        else:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(color("surface")))
+        painter.drawRoundedRect(rect, 7, 7)
         symbol = str(index.data(Qt.ItemDataRole.UserRole)).removesuffix("-USDT-SWAP")
         price = str(index.data(Qt.ItemDataRole.UserRole+1))
         fresh = index.data(Qt.ItemDataRole.UserRole+2)

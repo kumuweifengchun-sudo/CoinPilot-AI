@@ -8,10 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 from PyQt6.QtTest import QTest
 
-from coinpilot_ai.review.ai import AiClient
-from coinpilot_ai.trading.history import HistorySync
 from coinpilot_ai.core.credentials import CredentialVault
-from coinpilot_ai.core.store import Store
 from coinpilot_ai.integrations.transport import JsonTransport
 
 
@@ -64,24 +61,6 @@ def wait_for(app, predicate, timeout=3):
     assert predicate(), "异步操作未完成"
 
 
-@pytest.mark.parametrize("protocol", ["responses", "messages", "chat"])
-def test_three_protocols_over_real_qt_http(app, http_server, protocol):
-    base, seen = http_server
-    transport = JsonTransport()
-    transport.set_proxy({"proxy_enabled": False})
-    class Vault:
-        def read(self, key):
-            return {"key": "dummy-test-key"}
-    client = AiClient(transport, Vault())
-    config = {"id": "test", "protocol": protocol, "model": "test", "base_url": base + "/v1"}
-    results = []
-    client.ask(config, "测试内容", lambda text, error: results.append((text, error)))
-    wait_for(app, lambda: bool(results))
-    assert results == [(protocol + " ok", None)]
-    assert len(seen) == 1 and "测试内容" in json.dumps(seen[0][2], ensure_ascii=False)
-    transport.close()
-
-
 def test_cancel_error_and_no_redirect_preserve_uncertainty(app, http_server):
     base, seen = http_server
     transport = JsonTransport()
@@ -105,39 +84,6 @@ def test_cancel_error_and_no_redirect_preserve_uncertainty(app, http_server):
     transport.close()
 
 
-def test_history_pagination_dedup_and_failure_coverage(app, tmp_path):
-    store = Store(tmp_path / "history.db")
-    class Api:
-        def __init__(self):
-            self.calls = []
-        def get(self, path, callback, params=None, private=False):
-            params = require(params)
-            self.calls.append((path, dict(params)))
-            if "fills-history" in path:
-                if "after" not in params:
-                    rows = [{"instId": "BTC-USDT-SWAP", "billId": str(1000-i), "ts": "2000000"} for i in range(100)]
-                else:
-                    rows = [{"instId": "BTC-USDT-SWAP", "billId": "900", "ts": "1900000"}]
-                callback(rows, None)
-            elif "bills-archive" in path:
-                from coinpilot_ai.integrations.transport import ApiError
-                callback(None, ApiError("forbidden", "403"))
-            else:
-                callback([], None)
-    api = Api()
-    done = []
-    sync = HistorySync(api, store, "demo:x", lambda *_: None, done.append)
-    assert sync.start(1000, 3000)
-    assert not sync.start(1000, 3000)
-    wait_for(app, lambda: bool(done), timeout=4)
-    assert len(store.list("fills", "demo:x")) == 101
-    assert api.calls[1][1]["after"] == "901"
-    assert not done[0]["complete"]
-    assert "bills" in done[0]["results"]
-    assert store.get("state", "history_cursor", scope="demo:x") is None
-    store.close()
-
-
 def test_windows_credential_roundtrip_isolated_namespace():
     import sys
     import uuid
@@ -150,19 +96,3 @@ def test_windows_credential_roundtrip_isolated_namespace():
         assert vault.read("test") == {"key": "non-sensitive-test-value", "secret": "中文"}
     finally:
         vault.delete("test")
-
-
-def test_history_future_ranges_and_older_sync_do_not_advance_wrong_cursor(app, tmp_path):
-    store = Store(tmp_path / "range.db")
-    class Api:
-        def get(self, path, callback, params=None, private=False):
-            callback([], None)
-    done = []
-    sync = HistorySync(Api(), store, "demo", lambda *_: None, done.append)
-    with pytest.raises(ValueError):
-        sync.start(time.time()+3600, time.time()+7200)
-    store.put("state", "history_cursor", 10000, "demo")
-    sync.start(1000, 3000)
-    wait_for(app, lambda: bool(done), timeout=4)
-    assert store.get("state", "history_cursor", scope="demo") == 10000
-    store.close()

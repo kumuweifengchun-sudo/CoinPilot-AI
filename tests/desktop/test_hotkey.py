@@ -75,3 +75,25 @@ def test_native_message_dispatch_and_closed_callbacks(app):
     hotkey.close()
     QTest.qWait(10)
     assert results == [True]
+
+
+def test_extra_arrow_hotkeys_register_dispatch_and_release(app):
+    steps = []
+    api = FakeAPI()
+    hotkey = GlobalHotkey(lambda: None, api=api)
+    try:
+        left_id = hotkey.register_extra("Alt+Left", lambda: steps.append(-1))
+        right_id = hotkey.register_extra("Alt+Right", lambda: steps.append(1))
+        assert api.registrations[left_id] == (0x4000 | 1, 0x25)
+        assert api.registrations[right_id] == (0x4000 | 1, 0x27)
+        message = wintypes.MSG()
+        message.message = 0x0312
+        message.wParam = right_id
+        assert hotkey.nativeEventFilter(b"windows_dispatcher_MSG", ctypes.addressof(message)) == (True, 0)
+        message.wParam = left_id
+        assert hotkey.nativeEventFilter(b"windows_dispatcher_MSG", ctypes.addressof(message)) == (True, 0)
+        QTest.qWait(10)
+        assert steps == [1, -1]
+    finally:
+        hotkey.close()
+    assert not api.registrations

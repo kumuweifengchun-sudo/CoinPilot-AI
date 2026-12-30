@@ -81,7 +81,9 @@ class MarketTools:
             if not quote:
                 return ToolResult.failure("该合约没有报价")
             now = time.time()
-            fresh = -5 <= now - float(quote.get("time", 0)) <= 30
+            raw_time = quote.get("time", 0)
+            quote_time = float(raw_time) if isinstance(raw_time, (int, float, str)) and not isinstance(raw_time, bool) else 0.0
+            fresh = -5 <= now - quote_time <= 30
             data = {key: quote[key] for key in ("price", "time", "source", "instrument") if key in quote}
             return ToolResult(True, now, "okx", "live" if fresh else "stale",
                               () if fresh else ("报价已过期，不能作为当前价格",), payload(data))

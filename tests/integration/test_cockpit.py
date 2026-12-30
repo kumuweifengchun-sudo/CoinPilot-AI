@@ -1,21 +1,14 @@
-from coinpilot_ai.ui.qt import require
-import json
-import time
 from decimal import Decimal
+import time
 
 import pytest
-from PyQt6.QtTest import QTest
 
-from coinpilot_ai.core.config import DEFAULT_CONFIG
-from coinpilot_ai.review.ai import PromptLibrary, build_request, extract_text, parse_draft, render_prompt, service_url
-from coinpilot_ai.trading.alerts import AlertEngine, validate_rule
-from coinpilot_ai.trading.models import OrderDraft, number
-from coinpilot_ai.review.journal import aggregate, summarize
-from coinpilot_ai.integrations.okx import OkxClient, sign
 from coinpilot_ai.application.service import CockpitService
+from coinpilot_ai.core.config import DEFAULT_CONFIG
 from coinpilot_ai.core.store import Store
-from coinpilot_ai.trading.service import TradingService
-from coinpilot_ai.integrations.transport import ApiError
+from coinpilot_ai.review.journal import aggregate, summarize
+from coinpilot_ai.trading.models import OrderDraft, instrument_id, number
+from coinpilot_ai.trading.risk_policy import RiskPolicy
 from coinpilot_ai.workbench.window import Workbench
 
 
@@ -28,6 +21,9 @@ class MemoryVault:
 
     def write(self, key, value):
         self.values[key] = dict(value)
+
+    def delete(self, key):
+        self.values.pop(key, None)
 
 
 @pytest.fixture
@@ -51,39 +47,6 @@ SPEC = {"instId": "BTC-USDT-SWAP", "state": "live", "ctType": "linear", "settleC
         "lotSz": ".01", "minSz": ".01", "tickSz": ".1", "ctVal": ".01"}
 
 
-def test_mini_background_requirements_and_idempotent_start(service, monkeypatch):
-    assert not service.needs_background_monitoring
-    service.store.put("rule", "disabled", {"enabled": False}, service.environment)
-    assert not service.needs_background_monitoring
-    service.store.put("rule", "enabled", {"enabled": True}, service.environment)
-    assert service.needs_background_monitoring
-    service.store.delete("rule", "enabled", service.environment)
-    service.api.credentials = {"key": "offline-test"}
-    assert service.needs_background_monitoring
-    service.api.credentials = {}
-    service.environment = "paper"
-    assert service.needs_background_monitoring
-    service.environment = "demo"
-    calls = []
-    monkeypatch.setattr(service.chart_feed, "activate", lambda: calls.append("chart"))
-    monkeypatch.setattr(service, "refresh_market", lambda: calls.append("market"))
-    monkeypatch.setattr(service, "_tick", lambda: calls.append("tick"))
-    service.start()
-    service.start()
-    assert calls == ["chart", "market", "tick"]
-    assert service.timer.isActive()
-
-
-def test_unchanged_order_poll_does_not_rewrite_database(service):
-    row = {"ordId": "test-order", "state": "live", "accFillSz": "0", "uTime": "1"}
-    service._observe_order(row)
-    before = service.store.db.total_changes
-    service._observe_order(dict(row))
-    assert service.store.db.total_changes == before
-    service._observe_order(dict(row, accFillSz="1"))
-    assert service.store.get("orders", "test-order", scope=service.scope)["accFillSz"] == "1"
-
-
 def payload(draft, positions=None, mode="net_mode", **kwargs):
     return draft.payload(SPEC, {"posMode": mode, "time": 100}, positions or [],
                          {"price": "60000", "source": "okx", "time": 100}, kwargs.get("now", 100), "cw123")
@@ -93,6 +56,28 @@ def payload(draft, positions=None, mode="net_mode", **kwargs):
 def test_nonfinite_amounts_rejected(value):
     with pytest.raises(ValueError):
         number(value)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("pepe", "PEPE-USDT-SWAP"),
+        ("BTC", "BTC-USDT-SWAP"),
+        ("1000pepe", "1000PEPE-USDT-SWAP"),
+        ("ETHUSDT", "ETH-USDT-SWAP"),
+        ("sol/usdt", "SOL-USDT-SWAP"),
+        ("doge-usdt", "DOGE-USDT-SWAP"),
+        ("ZEC-USDT-SWAP", "ZEC-USDT-SWAP"),
+    ],
+)
+def test_instrument_id_accepts_plain_coin_names_as_usdt_swap(raw, expected):
+    assert instrument_id(raw) == expected
+
+
+@pytest.mark.parametrize("bad", ["", "USDT", "USDC", "USD", "12345", "BTCUSDC", "BTC-USDC-SWAP", "BTC-USD-SWAP", "ETH-BTC", "BAD-SYM!"])
+def test_instrument_id_rejects_non_usdt_and_invalid_values(bad):
+    with pytest.raises(ValueError):
+        instrument_id(bad)
 
 
 def test_order_validation_precision_freshness_and_protection():
@@ -130,84 +115,6 @@ def test_hedge_close_has_position_side():
     assert "reduceOnly" not in result
 
 
-class FakeApi:
-    credentials: dict[str, str]
-    def __init__(self):
-        self.posts, self.gets = [], []
-
-    def post(self, path, data, callback):
-        self.posts.append((path, data, callback))
-
-    def get(self, path, callback, params=None, private=False):
-        self.gets.append((path, params, callback))
-
-
-def test_confirmation_consumed_once_and_uncertain_orders_reconciled(store):
-    api = FakeApi()
-    service = TradingService(api, store, "demo:test", lambda d, c: dict(payload(d), clOrdId=c), lambda _: None)
-    draft = OrderDraft("BTC-USDT-SWAP", size="1")
-    token, request = service.prepare(draft, {"reason": "test"})
-    with pytest.raises(ValueError, match="确认"):
-        service.submit(token)
-    key = service.submit(token, confirmed=True)
-    assert len(api.posts) == 1
-    with pytest.raises(ValueError):
-        service.submit(token, confirmed=True)
-    api.posts[0][2](None, ApiError("timeout", uncertain=True))
-    assert store.get("local_order", key, scope="demo:test")["status"] == "unknown"
-    api.gets[0][2](None, ApiError("not found", "51603"))
-    assert store.get("local_order", key, scope="demo:test")["status"] == "unknown"
-    with pytest.raises(ValueError, match="待确认"):
-        service.prepare(draft, {})
-    recovered = TradingService(api, store, "demo:test", lambda d, c: dict(payload(d), clOrdId=c), lambda _: None)
-    recovered.recover()
-    api.gets[-1][2]([{"ordId": "1", "state": "filled", "instId": draft.instrument}], None)
-    assert store.get("local_order", key, scope="demo:test")["status"] == "filled"
-    assert len(api.posts) == 1
-
-
-def test_live_gate_and_modified_drafts_cannot_bypass_confirmation(store):
-    service = TradingService(FakeApi(), store, "live:x", lambda *_: {}, lambda _: None, allowed=lambda: False)
-    with pytest.raises(ValueError, match="未解锁"):
-        service.prepare(OrderDraft("BTC-USDT-SWAP", size="1"), {})
-
-
-def rule(metric="price", threshold="100", cooldown=300):
-    return validate_rule({"name": "test", "instrument": "BTCUSDT", "mode": "all", "cooldown": cooldown,
-                          "conditions": [{"metric": metric, "op": "above", "threshold": threshold, "window": 60}]})
-
-
-def test_rules_baseline_cooldown_rearm_and_stale_gap():
-    engine, r = AlertEngine(), rule()
-    def run(price, now, age=0):
-        return engine.evaluate("a", r, {"source": "okx", "price": str(price), "time": now-age}, [], {}, now)
-    assert run(110, 1000) is None  # 启动时不把已成立条件当作新穿越。
-    assert run(90, 1001) is None
-    assert run(101, 1002)["evidence"][0]["value"] == "101"
-    assert run(102, 1500) is None
-    assert run(90, 1501) is None
-    assert run(101, 1502)
-    assert run(90, 1503) is None
-    assert run(105, 1504) is None  # 冷却内抑制，持续成立不延迟补报。
-    assert run(106, 2000) is None
-    assert run(90, 2001, age=40) is None
-    assert run(110, 2002) is None
-
-
-def test_change_window_needs_continuous_observations():
-    engine, r = AlertEngine(), rule("change_pct", "1", 0)
-    for now in range(1000, 1061):
-        engine.tick("BTC-USDT-SWAP", "100", now)
-    q = {"source": "okx", "price": "100", "time": 1060}
-    assert engine.evaluate("a", r, q, [], {}, 1060) is None
-    q.update(price="102", time=1061)
-    engine.tick("BTC-USDT-SWAP", "102", 1061)
-    assert engine.evaluate("a", r, q, [], {}, 1061)
-    engine.tick("BTC-USDT-SWAP", "110", 1200)
-    q.update(price="110", time=1200)
-    assert engine.evaluate("a", r, q, [], {}, 1200) is None
-
-
 def fill(identity, size, side, pnl="0", fee="-1", pos_side="net", stamp=None, **extra):
     return dict({"billId": str(identity), "ordId": str(identity), "instId": "BTC-USDT-SWAP", "fillTime": str(stamp or identity*1000),
                  "ts": str(stamp or identity*1000), "side": side, "posSide": pos_side, "fillSz": size, "fillPx": "60000",
@@ -238,40 +145,6 @@ def test_journal_incomplete_history_and_ambiguous_funding():
     assert not unknown and trades[0]["funding"] == -2
 
 
-@pytest.mark.parametrize("protocol,suffix", [("responses", "/responses"), ("messages", "/messages"), ("chat", "/chat/completions")])
-def test_ai_protocol_requests(protocol, suffix):
-    config = {"protocol": protocol, "base_url": "https://example.com/v1", "model": "my-model"}
-    url, headers, body = build_request(config, "test-secret", "system", "user")
-    assert url == "https://example.com/v1" + suffix
-    data = json.loads(body)
-    assert data["model"] == "my-model" and "test-secret" not in body.decode()
-    assert "tools" not in data
-    if protocol == "messages":
-        assert headers["x-api-key"] == "test-secret" and data["max_tokens"] > 0
-    elif protocol == "responses":
-        assert data["store"] is False and data["input"] == "user"
-    else:
-        assert data["messages"][1]["content"] == "user"
-
-
-def test_ai_parsing_and_prompt_versions(store):
-    assert extract_text("responses", {"output": [{"type": "message", "content": [{"type": "output_text", "text": "r"}]}]}) == "r"
-    assert extract_text("messages", {"content": [{"type": "thinking", "thinking": "private"}, {"type": "text", "text": "m"}]}) == "m"
-    assert extract_text("chat", {"choices": [{"message": {"content": "c"}}]}) == "c"
-    with pytest.raises(ValueError):
-        extract_text("chat", {"error": {"message": "secret"}})
-    with pytest.raises(ValueError):
-        service_url("https://key:secret@example.com/v1", "chat")
-    library = PromptLibrary(store)
-    key, original = library.templates("review")[0]
-    store.append("report", {"template": original}, "demo")
-    library.save("review", original["name"], "自定义：{{trades}}", key)
-    assert store.get("template", key)["version"] == 2
-    assert store.list("report", "demo")[0][1]["template"]["version"] == 1
-    assert "完整事实资料" in render_prompt("按我自己的方式分析", {"trades": [1]})
-    assert parse_draft('分析\n```json\n{"instrument":"BTCUSDT"}\n```')["instrument"] == "BTCUSDT"
-
-
 def test_scopes_and_store_persistence(store):
     store.put("order", "1", {"value": 1}, "demo:a")
     store.put("order", "1", {"value": 2}, "live:a")
@@ -280,40 +153,32 @@ def test_scopes_and_store_persistence(store):
     assert store.get("order", "1", scope="demo:b") is None
 
 
-def test_okx_signature_uses_exact_body_and_simulation_header():
-    class Transport:
-        def request(self, method, url, headers, body, callback):
-            self.request_data = method, url, headers, body
-    transport = Transport()
-    api = OkxClient(transport, {"key": "k", "secret": "s", "passphrase": "p"})
-    api.post("/api/v5/trade/order", {"instId": "BTC-USDT-SWAP", "sz": "1"}, lambda *_: None)
-    method, url, headers, body = transport.request_data
-    assert headers["x-simulated-trading"] == "1"
-    assert headers["OK-ACCESS-SIGN"] == sign("s", headers["OK-ACCESS-TIMESTAMP"], method, "/api/v5/trade/order", body)
-
-
 def test_workbench_closing_keeps_service_and_mini_compatibility(service, app):
     window = Workbench(service, lambda: None)
     window.show()
     app.processEvents()
-    assert window.pages.count() == 3
+    assert window.pages.count() == 4
     assert service.settings["watchlist"] == ["BTC-USDT-SWAP", "ETH-USDT-SWAP", "SOL-USDT-SWAP"]
     window.close()
     assert not window.isVisible() and not service.closed
     window.exiting = True
     window.show()
     assert window.close() is True
-    assert not service.trading_allowed() if service.environment == "live" else service.trading_allowed()
+    assert service.trading_allowed()
     window.deleteLater()
     app.processEvents()
 
 
-def test_real_trading_requires_all_demo_checks(service):
+def test_real_trading_unlocked_directly_and_blocked_by_kill_switch(service):
     service.environment = "live"
+    assert service.trading_allowed()
+    service.set_kill_switch(True, "manual emergency stop")
+    assert service.kill_switch_active
     assert not service.trading_allowed()
     service.environment = "demo"
-    for check in ("open", "close", "cancel", "protection", "recovery"):
-        service.mark_demo(check, {"time": 100})
+    assert not service.trading_allowed()
+    service.set_kill_switch(False)
+    assert service.trading_allowed()
     service.environment = "live"
     assert service.trading_allowed()
 
@@ -331,98 +196,94 @@ def test_cockpit_rejects_buffered_old_quotes_without_changing_mini_feed(service)
     assert service.quotes["BTC-USDT-SWAP"]["price"] == "61000"
 
 
-def test_simulated_broker_full_order_protection_cancel_recovery_flow(service):
-    class Broker:
-        credentials = {"key": "test"}
-
-        def __init__(self):
-            self.orders, self.positions, self.algos = {}, [], []
-            self.offline = False
-
-        def get(self, path, callback, params=None, private=False):
-            if self.offline:
-                callback(None, ApiError("offline", "0"))
-                return
-            if path.endswith("/config"):
-                data = [{"posMode": "net_mode"}]
-            elif path.endswith("/balance"):
-                data = [{"totalEq": "1000"}]
-            elif path.endswith("/positions"):
-                data = self.positions
-            elif path.endswith("/orders-pending"):
-                data = [o for o in self.orders.values() if o["state"] == "live"]
-            elif path.endswith("/orders-algo-pending"):
-                data = self.algos
-            elif path.endswith("/order"):
-                data = [self.orders[require(params)["clOrdId"]]]
-            else:
-                data = []
-            callback(data, None)
-
-        def post(self, path, data, callback):
-            if path.endswith("/order"):
-                identity = str(len(self.orders) + 1)
-                row = dict(data, ordId=identity, state="live" if data["ordType"] == "limit" else "filled", uTime=str(int(time.time()*1000)))
-                self.orders[data["clOrdId"]] = row
-                if data.get("reduceOnly"):
-                    self.positions = []
-                elif row["state"] == "filled":
-                    self.positions = [{"instId": data["instId"], "posId": "p1", "posSide": "net", "pos": data["sz"], "mgnMode": "cross"}]
-                callback([{"ordId": identity, "sCode": "0"}], None)
-            elif path.endswith("/cancel-order"):
-                for order in self.orders.values():
-                    if order["ordId"] == data["ordId"]:
-                        order.update(state="canceled", uTime=str(int(time.time()*1000)))
-                callback([{"sCode": "0"}], None)
-            elif path.endswith("/order-algo"):
-                self.algos = [dict(data, algoId="algo1", state="live")]
-                callback([{"algoId": "algo1", "sCode": "0"}], None)
-    broker = Broker()
-    service.api = broker
-    service.trading.api = broker
+def test_cloud_execution_routing_enforces_kill_switch_and_risk_policy(service, monkeypatch):
+    service.save_backend(enabled=True, url="https://example.invalid", token="tok-1234567890")
+    now = time.time()
     service.specs = {SPEC["instId"]: SPEC}
-    service.quotes[SPEC["instId"]] = {"price": "60000", "source": "okx", "time": time.time()}
-    service.refresh_account()
-    def submit(draft):
-        token, _ = service.trading.prepare(draft, {})
-        key = service.trading.submit(token, confirmed=True)
-        service.refresh_account()
-        return key
-    submit(OrderDraft(SPEC["instId"], size="1"))
-    assert service.store.get("demo_check", "open")
-    service.trade_action("/api/v5/trade/order-algo", {"instId": SPEC["instId"], "slTriggerPx": "59000", "tpTriggerPx": "62000"}, lambda *_: None)
-    assert service.store.get("demo_check", "protection")
-    submit(OrderDraft(SPEC["instId"], action="close", size="1"))
-    assert service.store.get("demo_check", "close")
-    key = submit(OrderDraft(SPEC["instId"], order_type="limit", price="59000", size="1"))
-    order_id = service.store.get("local_order", key, scope=service.scope)["order_id"]
-    service.trade_action("/api/v5/trade/cancel-order", {"instId": SPEC["instId"], "ordId": order_id}, lambda *_: None)
-    service.trading.recover()
-    assert service.store.get("demo_check", "cancel")
-    broker.offline = True
-    service.refresh_account()
-    assert service.account["time"] == 0
-    broker.offline = False
-    service.refresh_account()
-    assert service.store.get("demo_check", "recovery")
-    service.environment = "live"
-    assert service.trading_allowed()
+    service.quotes[SPEC["instId"]] = {"price": "60000", "source": "okx", "time": now}
+    service.balance = {"totalEq": "10000"}
+    service.account = {"posMode": "net_mode", "time": now}
+    service.save_risk_policy(RiskPolicy(require_stop_loss=True).to_dict())
 
+    calls = []
 
-def test_unknown_protection_request_blocks_duplicate_until_reconciled(service):
-    broker = FakeApi()
-    broker.credentials = {"key": "test"}
-    service.api = broker
-    service.account = {"time": time.time()}
-    service.refresh_account = lambda: None
-    request = {"instId": "BTC-USDT-SWAP", "algoClOrdId": "testalgo", "ordType": "oco", "sz": "1"}
-    service.trade_action("/api/v5/trade/order-algo", request, lambda *_: None)
-    broker.posts[0][2](None, ApiError("timeout", uncertain=True))
-    with pytest.raises(ValueError, match="待确认"):
-        service.trade_action("/api/v5/trade/order-algo", request, lambda *_: None)
-    assert len(broker.posts) == 1 and broker.gets[-1][1] == {"algoClOrdId": "testalgo"}
-    broker.gets[-1][2]([{"algoId": "1", "state": "live"}], None)
-    assert service.store.list("action", service.scope)[0][1]["status"] == "confirmed"
+    def fake_account(env, callback):
+        calls.append(("account", env))
+        callback(
+            {
+                "account": {"posMode": "net_mode", "acctLv": "2"},
+                "balance": {"totalEq": "12345"},
+                "positions": [],
+                "pending_orders": [],
+                "algos": [],
+                "time": now,
+            },
+            None,
+        )
+
+    def fake_submit(env, payload_data, callback):
+        calls.append(("submit", env, dict(payload_data)))
+        callback({"status": "filled", "order_id": "ord-1"}, None)
+
+    monkeypatch.setattr(service.backend, "execution_account", fake_account)
+    monkeypatch.setattr(service.backend, "submit_execution_order", fake_submit)
+
+    service.refresh_account()
+    assert calls[0] == ("account", "demo")
+    assert service.balance["totalEq"] == "12345"
+
+    # 缺少止损时本地风控拦截，不发往云端
+    results = []
+    with pytest.raises(ValueError, match="STOP_LOSS_REQUIRED"):
+        service.submit_order(OrderDraft(SPEC["instId"], size="1"), source="manual", callback=lambda r, e: results.append((r, e)))
+    assert len(calls) == 1 and not results
+
+    # 带止损正常路由至云端
+    service.submit_order(
+        OrderDraft(SPEC["instId"], size="1", stop_loss="59000"),
+        source="manual",
+        callback=lambda r, e: results.append((r, e)),
+    )
+    assert calls[1][0] == "submit" and calls[1][1] == "demo"
+    assert calls[1][2]["source"] == "manual"
+    assert results[0][1] is None and results[0][0]["status"] == "filled"
+
+    # 开启 Kill Switch 后阻断人工开仓（submit 成功后会触发一次 account 刷新）
+    calls_before_kill = len(calls)
+    ks_pushes = []
+    risk_pushes = []
+    monkeypatch.setattr(
+        service.backend,
+        "trigger_kill_switch",
+        lambda env, active, reason, close_all, cb: (ks_pushes.append((env, active, reason, close_all)), cb({"ok": True}, None)),
+    )
+    monkeypatch.setattr(
+        service.backend,
+        "update_execution_risk",
+        lambda env, pol, cb: (risk_pushes.append((env, dict(pol))), cb({"ok": True}, None)),
+    )
+    service.set_kill_switch(True, "测试急停")
+    assert ks_pushes == [("demo", True, "测试急停", False)]
+    with pytest.raises(ValueError, match="急停"):
+        service.submit_order(
+            OrderDraft(SPEC["instId"], size="1", stop_loss="59000"),
+            source="manual",
+            callback=lambda r, e: results.append((r, e)),
+        )
+    assert len(calls) == calls_before_kill
+
+    # save_risk_policy 同步推送至云端，sync_risk_from_cloud 以云端为权威源拉取覆盖本地
+    service.save_risk_policy({"require_stop_loss": False, "kill_switch": False})
+    assert len(risk_pushes) == 1 and risk_pushes[0][0] == "demo"
+    monkeypatch.setattr(
+        service.backend,
+        "get_execution_risk",
+        lambda env, cb: cb({"env": env, "policy": {"require_stop_loss": True, "kill_switch": True, "kill_switch_reason": "云端熔断"}}, None),
+    )
+    service.sync_risk_from_cloud()
+    assert service.kill_switch_active is True
+    assert service.risk_policy().require_stop_loss is True
+    assert service.risk_policy().kill_switch_reason == "云端熔断"
 
 
 def test_review_only_sends_unassigned_costs_relevant_to_selected_trades(service):

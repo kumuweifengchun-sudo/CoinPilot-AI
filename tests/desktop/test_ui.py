@@ -181,6 +181,27 @@ def test_apply_during_animation_retains_quotes_and_resets(widget):
     assert "SOLUSDT" not in widget.quotes
 
 
+def test_alt_arrow_keys_step_symbols_both_directions_even_when_cycle_disabled(widget):
+    widget.apply_settings({**widget.config, "cycle_enabled": False}, request=False)
+    assert widget.current_index == 0
+    QTest.keyClick(widget, Qt.Key.Key_Right, Qt.KeyboardModifier.AltModifier)
+    assert widget.current_index == 1
+    assert widget._slide_direction == 1
+    # 动画运行中连续按右方向键不丢键，继续切换下一币种
+    QTest.keyClick(widget, Qt.Key.Key_Right, Qt.KeyboardModifier.AltModifier)
+    assert widget.current_index == 2
+    assert widget._slide_direction == 1
+    # 左方向键切回上一个币种，并支持从第 0 个绕回末尾
+    QTest.keyClick(widget, Qt.Key.Key_Left, Qt.KeyboardModifier.AltModifier)
+    assert widget.current_index == 1
+    assert widget._slide_direction == -1
+    widget.step_symbol(-1)
+    assert widget.current_index == 0
+    widget.step_symbol(-1)
+    assert widget.current_index == len(widget.symbols) - 1
+    assert "Alt+←/→" in widget.toolTip()
+
+
 def test_width_does_not_shrink_with_small_prices_or_rotation(widget, app):
     widget._price_ready("BTCUSDT", Decimal("123456789.12345678"), "")
     width = widget.width()
@@ -288,7 +309,7 @@ def test_hotkey_setting_validation_and_save(widget):
 
 
 def test_source_selection_persists_and_old_quote_origin_remains_honest(widget):
-    widget._price_ready("BTCUSDT", Decimal("100"), "", "binance")
+    widget._price_ready("BTCUSDT", Decimal("100"), "", "okx")
     dialog = SettingsDialog(widget)
     dialog.source_combo.setCurrentIndex(dialog.source_combo.findData("okx"))
     assert widget.client.source == "auto"
@@ -296,12 +317,12 @@ def test_source_selection_persists_and_old_quote_origin_remains_honest(widget):
     assert widget.client.source == widget.store.load()["price_source"] == "okx"
     widget._price_ready("BTCUSDT", None, "OKX：网络请求失败", "")
     assert widget.quotes["BTCUSDT"].price == Decimal("100")
-    assert widget.quotes["BTCUSDT"].source == "binance"
-    assert "报价来源：Binance" in widget.toolTip()
-    assert "当前模式：欧易（OKX）" in widget.toolTip()
-    widget._price_ready("BTCUSDT", Decimal("101"), "", "okx")
     assert widget.quotes["BTCUSDT"].source == "okx"
     assert "报价来源：OKX" in widget.toolTip()
+    assert "当前模式：欧易（OKX）" in widget.toolTip()
+    widget._price_ready("BTCUSDT", Decimal("101"), "", "cloud")
+    assert widget.quotes["BTCUSDT"].source == "cloud"
+    assert "报价来源：云端" in widget.toolTip()
     dialog.deleteLater()
 
 
@@ -377,7 +398,7 @@ def test_compact_menu_actions_and_submenu(widget):
     assert menu.font().pixelSize() == 11
     source_menu = menu.actions()[1].menu()
     assert source_menu.font().pixelSize() == 11
-    source_menu.actions()[2].trigger()
+    source_menu.actions()[1].trigger()
     assert widget.config["price_source"] == "okx"
     menu.actions()[0].trigger()
     assert widget.config["mini_mode"] is False
@@ -437,10 +458,13 @@ def test_startup_read_failure_allows_other_settings_to_save(widget):
 
 def test_proxy_draft_validation_save_and_disable(widget):
     dialog = SettingsDialog(widget)
-    assert dialog.proxy_check.isChecked()
+    assert not dialog.proxy_check.isChecked()
+    assert not dialog.proxy_host_edit.isEnabled()
     assert dialog.proxy_type_combo.currentData() == "socks5"
     assert dialog.proxy_host_edit.text() == "127.0.0.1"
     assert dialog.proxy_port_spin.value() == 7897
+    dialog.proxy_check.setChecked(True)
+    assert dialog.proxy_host_edit.isEnabled()
     dialog.proxy_host_edit.setText("socks5://127.0.0.1:7897")
     dialog._save()
     assert "代理主机地址无效" in dialog.feedback.text()
@@ -450,6 +474,7 @@ def test_proxy_draft_validation_save_and_disable(widget):
     dialog.proxy_type_combo.setCurrentIndex(dialog.proxy_type_combo.findData("http"))
     assert widget.client.proxy_config["proxy_port"] == 7897
     dialog._save()
+    assert widget.store.load()["proxy_enabled"] is True
     assert widget.store.load()["proxy_host"] == "localhost"
     assert widget.client.proxy_config["proxy_port"] == 1080
     assert widget.client.proxy_config["proxy_type"] == "http"
@@ -462,4 +487,39 @@ def test_proxy_draft_validation_save_and_disable(widget):
     dialog._save()
     assert widget.store.load()["proxy_enabled"] is False
     assert widget.client.proxy_config["proxy_enabled"] is False
+    dialog.deleteLater()
+
+
+def test_settings_dialog_reorders_symbols_and_decimals(widget, app) -> None:
+    dialog = SettingsDialog(widget)
+    dialog.show()
+    app.processEvents()
+    dialog.symbol_edits[0].setText("ZEC")
+    dialog.decimal_spins[0].setValue(0)
+    dialog.symbol_edits[1].setText("BTC")
+    dialog.decimal_spins[1].setValue(2)
+    dialog.symbol_edits[2].setText("ETH")
+    dialog.decimal_spins[2].setValue(3)
+
+    assert len(dialog.symbol_drag_handles) == 3
+
+    # 通过按住第 2 行（BTC, 2）拖拽把手拖到第 1 行位置实现重排
+    handle = dialog.symbol_drag_handles[1]
+    target_y = dialog.symbol_rows[0].mapToGlobal(dialog.symbol_rows[0].rect().center()).y()
+    QTest.mousePress(handle, Qt.MouseButton.LeftButton, pos=handle.rect().center())
+    dialog._update_symbol_drag(target_y)
+    QTest.mouseRelease(handle, Qt.MouseButton.LeftButton, pos=handle.rect().center())
+    assert [e.text() for e in dialog.symbol_edits] == ["BTC", "ZEC", "ETH"]
+    assert [s.value() for s in dialog.decimal_spins] == [2, 0, 3]
+
+    # 将第 2 行（ZEC, 0）拖移到第 3 行
+    dialog.reorder_symbol(1, 2)
+    assert [e.text() for e in dialog.symbol_edits] == ["BTC", "ETH", "ZEC"]
+    assert [s.value() for s in dialog.decimal_spins] == [2, 3, 0]
+
+    dialog._save()
+    saved = widget.store.load()
+    assert (saved["symbol1"], saved["symbol2"], saved["symbol3"]) == ("BTCUSDT", "ETHUSDT", "ZECUSDT")
+    assert (saved["decimals1"], saved["decimals2"], saved["decimals3"]) == (2, 3, 0)
+    dialog.close()
     dialog.deleteLater()

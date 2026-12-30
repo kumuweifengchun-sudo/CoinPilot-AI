@@ -508,12 +508,32 @@ class ChartPanel(QWidget):
     def set_data(self, rows, title=None):
         self.canvas.set_data(rows)
 
+    def _indicator_results_by_target(self):
+        overlays, panes = [], []
+        catalog = self.service.indicator_catalog
+        for setting, result in self.canvas.indicator_results:
+            instance = instance_from_record(setting, catalog)
+            definition = catalog.resolve(instance.definition, instance.definition_revision)
+            pair = (setting["id"], result)
+            if any(plot.target == "overlay" for plot in definition.plots):
+                overlays.append(pair)
+            if any(plot.target == "pane" for plot in definition.plots):
+                panes.append(pair)
+        return overlays, panes
+
+    @staticmethod
+    def _indicator_group_changed(before, after) -> bool:
+        return len(before) != len(after) or any(
+            bid != aid or bres is not ares for (bid, bres), (aid, ares) in zip(before, after)
+        )
+
     def indicators_ready(self, pair):
-        if self.isVisible() and pair[0] == self.instrument:
-            self.canvas.calculate_indicators()
-            self.canvas._plot_revision += 1
-            self.canvas.update()
-            self.update_indicator_strips()
+        if not self.isVisible() or pair[0] != self.instrument:
+            return
+        if pair == self.display_pair or any(
+                item.get("visible", True) and item.get("bar", "chart") == pair[1]
+                for item in self.indicator_book.indicators):
+            self.queue_refresh("indicators")
 
     def series_changed(self, change):
         if change.pair == self.pair and self.display_pair != self.pair:
@@ -522,16 +542,17 @@ class ChartPanel(QWidget):
             if (change.pair[0] == self.instrument and
                     any(item.get("bar", "chart") == change.pair[1]
                         for item in self.indicator_book.indicators if item.get("visible", True))):
-                self.canvas.calculate_indicators()
-                self.canvas._plot_revision += 1
-                self.canvas.update()
-                self.update_indicator_strips()
+                self.queue_refresh("indicators")
             return
         previous = self.pending_change
         if previous is not None and previous.pair == change.pair:
             bounds = [t for t in (previous.first, change.first) if t is not None]
+            c_firsts = [t for t in (previous.changed_first, change.changed_first) if t is not None]
+            c_lasts = [t for t in (previous.changed_last, change.changed_last) if t is not None]
             change = replace(change, first=min(bounds) if bounds else None,
-                             structural=change.structural or previous.structural)
+                             structural=change.structural or previous.structural,
+                             changed_first=min(c_firsts) if c_firsts else None,
+                             changed_last=max(c_lasts) if c_lasts else None)
         self.pending_change = change
         self.queue_refresh("series")
 
@@ -579,11 +600,35 @@ class ChartPanel(QWidget):
         change, self.pending_change = self.pending_change, None
         all_state = bool(kinds & {"selection", "environment", "show"})
         if all_state or "series" in kinds:
-            self.canvas.bind_series(s.chart_feed.get_series(self.display_pair), None if all_state else change)
-            self.update_indicator_strips()
+            before_overlays = before_panes = None
+            if "indicators" in kinds and not all_state:
+                before_overlays, before_panes = self._indicator_results_by_target()
+            series = s.chart_feed.get_series(self.display_pair)
+            was_current = self.canvas._series is series and self.canvas._series_revision == series.revision
+            affected = self.canvas.bind_series(series, None if all_state else change)
+            if was_current and "indicators" in kinds:
+                self.canvas.calculate_indicators()
+            if all_state or affected:
+                self.update_indicator_strips()
+            elif before_overlays is not None:
+                after_overlays, after_panes = self._indicator_results_by_target()
+                if self._indicator_group_changed(before_overlays, after_overlays):
+                    self.canvas._plot_revision += 1
+                    self.canvas.update()
+                if self._indicator_group_changed(before_panes, after_panes):
+                    self.update_indicator_strips()
             self.maybe_warm()
-            if not self.range_timer.isActive():
+            if (all_state or affected) and (not self.canvas.follow or self.display_pair != self.pair) and not self.range_timer.isActive():
                 self.range_timer.start()
+        elif "indicators" in kinds:
+            before_overlays, before_panes = self._indicator_results_by_target()
+            self.canvas.calculate_indicators()
+            after_overlays, after_panes = self._indicator_results_by_target()
+            if self._indicator_group_changed(before_overlays, after_overlays):
+                self.canvas._plot_revision += 1
+                self.canvas.update()
+            if self._indicator_group_changed(before_panes, after_panes):
+                self.update_indicator_strips()
         repaint = all_state
         if all_state or kinds & {"price", "status"}:
             quote = s.quotes.get(self.instrument, {})

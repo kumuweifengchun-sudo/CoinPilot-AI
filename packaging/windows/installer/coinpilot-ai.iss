@@ -40,7 +40,7 @@ OutputDir={#OutputDir}
 OutputBaseFilename=CoinPilotAI-Setup-{#AppVersion}-x64
 Compression=lzma2
 SolidCompression=yes
-CloseApplications=yes
+CloseApplications=no
 RestartApplications=no
 AlwaysRestart=no
 Uninstallable=yes
@@ -93,31 +93,52 @@ Filename: "{app}\coinpilot-ai.exe"; Description: "启动 CoinPilot AI"; WorkingD
 [Code]
 const
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
-  ExitFirst = 'CoinPilot AI 正在运行或程序文件不可写。请从系统托盘选择“退出”（关闭窗口只会隐藏），然后重试。';
+  ExitFirst = '无法自动关闭正在运行的 CoinPilot AI 或程序文件仍被占用。请从系统托盘选择“退出”（关闭窗口只会隐藏），然后重试。';
 
 #include "safety.iss"
 
 function CanReplaceApplication: Boolean;
 begin
   Result := CanReplaceFile(ExpandConstant('{app}\coinpilot-ai.exe')) and
-    CanReplaceFile(ExpandConstant('{app}\crypto-widget.exe'));
+    CanReplaceFile(ExpandConstant('{app}\crypto-widget.exe')) and
+    CanReplaceFile(ExpandConstant('{app}\_internal\python313.dll'));
+end;
+
+function EnsureApplicationClosed: Boolean;
+var
+  Attempt: Integer;
+  LegacyExe: string;
+begin
+  { 无论程序从当前安装目录还是其他路径在托盘运行，升级/卸载前统一先尝试自动关闭。 }
+  CloseProcessByName('coinpilot-ai.exe');
+  LegacyExe := ExpandConstant('{app}\crypto-widget.exe');
+  if FileExists(LegacyExe) then CloseProcessByName('crypto-widget.exe');
+
+  for Attempt := 1 to 30 do begin
+    Result := CanReplaceApplication;
+    if Result then begin
+      Sleep(250);
+      exit;
+    end;
+    Sleep(200);
+  end;
+  Result := CanReplaceApplication;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): string;
 begin
   Result := '';
   NeedsRestart := False;
-  { 静默升级同样受保护；绝不依赖自动关闭来结束托盘程序。 }
-  if not CanReplaceApplication then Result := ExitFirst;
+  if not EnsureApplicationClosed then Result := ExitFirst;
 end;
 
 function InitializeUninstall: Boolean;
 begin
-  Result := CanReplaceApplication;
+  Result := EnsureApplicationClosed;
   while not Result do begin
     if UninstallSilent then exit;
     if MsgBox(ExitFirst, mbError, MB_RETRYCANCEL) <> IDRETRY then exit;
-    Result := CanReplaceApplication;
+    Result := EnsureApplicationClosed;
   end;
 end;
 

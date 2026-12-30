@@ -119,7 +119,7 @@ def run_instance(app, args):
     config = store.load()
     activate_theme(config["ui_theme"])
     client = MarketClient(args.cache_dir, parent=app)
-    widget = CoinPilotWidget(config, store, client, startup=StartupManager(args.config, args.cache_dir))
+    widget = CoinPilotWidget(config, store, client, startup=StartupManager(args.config, args.cache_dir), start_requests=False)
     from coinpilot_ai.updates.ui import UpdateController
     app.updater = UpdateController(app, widget, args.cache_dir, automatic=args.quit_after <= 0)
     startup_warning = store.warning
@@ -129,9 +129,20 @@ def run_instance(app, args):
         startup_warning = "\n".join(part for part in (startup_warning, app.desktop.warning) if part)
     except (OSError, ValueError, sqlite3.Error) as exc:
         startup_warning = "\n".join(part for part in (startup_warning, "工作台启动失败，迷你窗口仍可使用：" + str(exc)) if part)
+    # 延迟到云端后端状态与中转绑定完成后再发首轮请求，避免启用云端时抢跑直连 OKX / 图标 CDN。
+    widget.reload_icons()
+    widget.update_prices()
     try:
         widget.hotkey = GlobalHotkey(widget.toggle_visibility)
         widget.hotkey.change(config["hide_hotkey"])
+        for combo_key, delta in (("Alt+Left", -1), ("Alt+Right", 1)):
+            try:
+                widget.hotkey.register_extra(
+                    combo_key,
+                    lambda step=delta: widget.step_symbol(step) if widget.isVisible() else None,
+                )
+            except ValueError:
+                pass
     except ValueError as exc:
         startup_warning = "\n".join(part for part in (startup_warning, str(exc)) if part)
     widget.show()

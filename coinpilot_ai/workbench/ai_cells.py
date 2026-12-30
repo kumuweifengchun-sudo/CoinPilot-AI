@@ -6,7 +6,7 @@ from typing import override
 
 from PyQt6.QtCore import Qt, QUrl
 from PyQt6.QtGui import QResizeEvent
-from PyQt6.QtWidgets import QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QTextBrowser, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QTextBrowser, QVBoxLayout, QWidget
 
 from coinpilot_ai.ai.models import JsonValue
 from coinpilot_ai.trading.models import OrderDraft
@@ -21,24 +21,28 @@ class _MessageBrowser(QTextBrowser):
         return None
 
 
-class AiMessageCell(QWidget):
+class AiMessageCell(QFrame):
     def __init__(self, text: str, *, user: bool = False, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self.setObjectName("aiUserBubble" if user else "aiAssistantBubble")
         self.message_text = text
         self.render_count = 0
         root = QVBoxLayout(self)
-        root.setContentsMargins(SPACING_SM, SPACING_SM, SPACING_SM, SPACING_SM)
+        root.setContentsMargins(12, 10, 12, 10)
+        root.setSpacing(SPACING_XS)
         row = QHBoxLayout()
         title = QLabel("你" if user else "CoinPilot AI")
-        title.setObjectName("sectionTitle")
+        title.setObjectName("cardTitle")
         row.addWidget(title)
         row.addStretch()
         copy = QPushButton("复制")
-        copy.setFixedWidth(48)
+        copy.setProperty("variant", "ghost")
+        copy.setCursor(Qt.CursorShape.PointingHandCursor)
         copy.clicked.connect(lambda: require(application().clipboard()).setText(self.message_text))
         row.addWidget(copy)
         root.addLayout(row)
         self.browser = _MessageBrowser()
+        self.browser.setObjectName("aiMessageText")
         self.browser.setFrameShape(QTextBrowser.Shape.NoFrame)
         self.browser.setOpenExternalLinks(False)
         self.browser.setOpenLinks(False)
@@ -72,6 +76,9 @@ TOOL_TITLES = {
     "get_derivatives": "读取衍生品数据", "get_account_summary": "读取账户摘要", "get_positions": "读取仓位",
     "get_open_orders": "读取挂单", "get_alerts": "读取提醒", "get_trade_history": "读取交易历史",
     "get_trade_review": "读取交易复盘", "calculate_position_plan": "计算风险仓位", "create_order_draft": "创建订单草稿",
+    "propose_order": "Co-pilot 下单提案", "propose_trade_action": "Co-pilot 交易操作提案",
+    "execute_order": "自主下单执行", "close_position": "自主平仓",
+    "cancel_order": "自主撤单", "set_leverage": "自主调杠杆",
     "list_indicators": "查询指标目录", "get_indicator_definition": "读取指标定义",
     "validate_indicator_script": "编译指标代码", "create_indicator_draft": "生成指标草稿",
     "apply_indicator_to_chart": "准备图表指标草稿",
@@ -123,12 +130,14 @@ class AiToolCard(QWidget):
         self.detail.setText(details)
 
 
-class AiOrderDraftCard(QWidget):
+class AiOrderDraftCard(QFrame):
     def __init__(self, draft: OrderDraft, load: Callable[[OrderDraft], None], parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self.setObjectName("surfaceCard")
         self.draft = draft
         root = QVBoxLayout(self)
-        root.setContentsMargins(SPACING_SM, SPACING_SM, SPACING_SM, SPACING_SM)
+        root.setContentsMargins(12, 10, 12, 10)
+        root.setSpacing(SPACING_SM)
         detail = QLabel(f"{draft.instrument} · {'做多' if draft.direction == 'long' else '做空'}\n"
                        f"入场：{draft.price or '市场价／待校验'}\n数量：{draft.size or '待补全'} 张\n"
                        f"止损：{draft.stop_loss or '待补全'}\n止盈：{draft.take_profit or '待补全'}\n"
@@ -137,8 +146,121 @@ class AiOrderDraftCard(QWidget):
         detail.setWordWrap(True)
         root.addWidget(detail)
         self.load_button = QPushButton("载入订单面板")
+        self.load_button.setObjectName("primary")
+        self.load_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.load_button.clicked.connect(lambda: load(self.draft))
         root.addWidget(self.load_button)
+
+
+class AiActionProposalCard(QFrame):
+    """Co-pilot 确认执行提案卡片：用户点击「批准执行」后直接通过风控与精度校验并提交。"""
+
+    def __init__(
+        self,
+        proposal: dict[str, JsonValue],
+        approve: Callable[[dict[str, JsonValue]], dict[str, object]],
+        load_draft: Callable[[OrderDraft], None] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("surfaceCard")
+        self.proposal = dict(proposal)
+        self._decided = False
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 10, 12, 10)
+        root.setSpacing(SPACING_SM)
+
+        kind = str(proposal.get("proposal_kind") or "order")
+        title = QLabel("Co-pilot 待确认操作提案")
+        title.setObjectName("sectionTitle")
+        root.addWidget(title)
+
+        draft_obj: OrderDraft | None = None
+        if kind == "order":
+            raw_draft = proposal.get("draft")
+            if isinstance(raw_draft, dict):
+                draft_obj = OrderDraft.from_ai(raw_draft)
+                summary = (
+                    f"{draft_obj.instrument} · {'开仓' if draft_obj.action == 'open' else '平仓'} "
+                    f"{'做多' if draft_obj.direction == 'long' else '做空'} · {draft_obj.order_type}\n"
+                    f"数量：{draft_obj.size} 张 · 价格：{draft_obj.price or '市价'}\n"
+                    f"止损：{draft_obj.stop_loss or '未设'} · 止盈：{draft_obj.take_profit or '未设'}"
+                )
+                if draft_obj.reason:
+                    summary += f"\n理由：{draft_obj.reason}"
+            else:
+                summary = "订单提案参数不完整"
+        elif kind == "cancel_order":
+            summary = f"撤单 · {proposal.get('instrument', '')} · ordId={proposal.get('order_id', '')}"
+            if proposal.get("reason"):
+                summary += f"\n理由：{proposal.get('reason')}"
+        else:
+            summary = (
+                f"调整杠杆 · {proposal.get('instrument', '')} · "
+                f"{proposal.get('margin', 'cross')} {proposal.get('leverage', '')}x"
+            )
+            if proposal.get("reason"):
+                summary += f"\n理由：{proposal.get('reason')}"
+
+        detail = QLabel(summary)
+        detail.setTextFormat(Qt.TextFormat.PlainText)
+        detail.setWordWrap(True)
+        root.addWidget(detail)
+
+        actions = QHBoxLayout()
+        actions.setSpacing(SPACING_XS)
+        self.approve_button = QPushButton("批准执行")
+        self.approve_button.setObjectName("primary")
+        self.approve_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.approve_button.clicked.connect(lambda: self._on_approve(approve))
+        actions.addWidget(self.approve_button)
+
+        self.load_button: QPushButton | None = None
+        if draft_obj is not None and load_draft is not None:
+            captured_draft = draft_obj
+            self.load_button = QPushButton("载入面板")
+            self.load_button.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.load_button.clicked.connect(lambda: load_draft(captured_draft))
+            actions.addWidget(self.load_button)
+
+        self.reject_button = QPushButton("拒绝")
+        self.reject_button.setProperty("variant", "danger-outline")
+        self.reject_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.reject_button.clicked.connect(self._on_reject)
+        actions.addWidget(self.reject_button)
+        root.addLayout(actions)
+
+        self.result_label = QLabel()
+        self.result_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.result_label.setWordWrap(True)
+        self.result_label.hide()
+        root.addWidget(self.result_label)
+
+    def _lock_buttons(self) -> None:
+        self._decided = True
+        self.approve_button.setEnabled(False)
+        self.reject_button.setEnabled(False)
+
+    def _on_approve(self, approve: Callable[[dict[str, JsonValue]], dict[str, object]]) -> None:
+        if self._decided:
+            return
+        try:
+            res = approve(self.proposal)
+        except Exception as exc:
+            self.result_label.setText(f"执行失败：{exc}")
+            self.result_label.show()
+            return
+        self._lock_buttons()
+        detail = res.get("client_id") or res.get("order_id") or res.get("leverage") or res.get("status", "ok")
+        self.result_label.setText(f"已批准并提交执行：{detail}")
+        self.result_label.show()
+
+    def _on_reject(self) -> None:
+        if self._decided:
+            return
+        self._lock_buttons()
+        self.result_label.setText("已拒绝，未执行任何交易操作。")
+        self.result_label.show()
 
 
 class AiIndicatorDraftCard(QWidget):

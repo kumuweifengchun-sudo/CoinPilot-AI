@@ -1,11 +1,12 @@
 """命名工作区快照；保留旧版 main 布局记录。"""
 from copy import deepcopy
+
 from coinpilot_ai.indicators.validation import migrate_instances
 
 
 class WorkspaceProfiles:
-    def __init__(self, service, layout, charts, scanner=None):
-        self.service, self.layout, self.charts, self.scanner = service, layout, charts, scanner
+    def __init__(self, service, layout, charts):
+        self.service, self.layout, self.charts = service, layout, charts
         self.active = service.store.get("workspace_active", "name", "默认")
         if not service.store.get("workspace_profile", "默认"):
             self.save("默认")
@@ -22,16 +23,22 @@ class WorkspaceProfiles:
             panel.canvas.flush_view()
         self.charts.save()
         primary = self.charts.panels[0].canvas
-        snapshot = {"version": 1, "layout": self.service.store.get("workspace_layout", "main", {}),
-                    "charts": self.service.store.get("chart_grid", "main", {}),
-                    "watchlist": list(self.service.settings["watchlist"]),
-                    "indicators": {"primary": deepcopy(self.service.chart_book.indicators),
-                                   "panes": {key: deepcopy(value["items"]) for key, value in
-                                             self.service.store.list("chart_indicators") if value.get("version") in (1, 2)}},
-                    "primary_view": self.service.chart_book.view(primary.environment, primary.instrument, primary.bar),
-                    "pane_views": {key: value for key, value in self.service.store.list("chart_pane_view")}}
-        if self.scanner is not None:
-            snapshot["scanner"] = self.scanner.export_state()
+        snapshot = {
+            "version": 1,
+            "layout": self.service.store.get("workspace_layout", "main", {}),
+            "charts": self.service.store.get("chart_grid", "main", {}),
+            "watchlist": list(self.service.settings["watchlist"]),
+            "indicators": {
+                "primary": deepcopy(self.service.chart_book.indicators),
+                "panes": {
+                    key: deepcopy(value["items"])
+                    for key, value in self.service.store.list("chart_indicators")
+                    if value.get("version") in (1, 2)
+                },
+            },
+            "primary_view": self.service.chart_book.view(primary.environment, primary.instrument, primary.bar),
+            "pane_views": {key: value for key, value in self.service.store.list("chart_pane_view")},
+        }
         self.service.store.put("workspace_profile", name, snapshot)
         return name
 
@@ -50,7 +57,7 @@ class WorkspaceProfiles:
         indicator_data = snapshot.get("indicators", {})
         primary_indicators = indicator_data.get("primary", self.service.chart_book.indicators)
         self.service.chart_book.save_indicators(primary_indicators)
-        for key in (f"pane{index}" for index in range(1, 6)):
+        for key in (f"pane{index}" for index in range(1, len(self.charts.panels))):
             items = deepcopy(indicator_data.get("panes", {}).get(key, primary_indicators))
             self.service.store.put("chart_indicators", key, migrate_instances(items, self.service.indicator_catalog))
         for key, _ in self.service.store.list("chart_pane_view"):
@@ -60,18 +67,21 @@ class WorkspaceProfiles:
         self.layout.restore()
         self.charts.apply_record(snapshot["charts"])
         for panel in self.charts.panels[1:]:
-            panel.indicator_book.save_indicators(self.service.store.get("chart_indicators", panel.local_key)["items"])
+            saved_ind = self.service.store.get("chart_indicators", panel.local_key)
+            if isinstance(saved_ind, dict) and "items" in saved_ind:
+                panel.indicator_book.save_indicators(saved_ind["items"])
             canvas = panel.canvas
-            view = self.service.store.get("chart_pane_view",
-                f"{canvas.view_key}/{canvas.environment}/{canvas.instrument}/{canvas.bar}", {})
+            view = self.service.store.get(
+                "chart_pane_view",
+                f"{canvas.view_key}/{canvas.environment}/{canvas.instrument}/{canvas.bar}",
+                {},
+            )
             if view:
                 canvas.restore_view(view)
         primary = self.charts.panels[0].canvas
         if snapshot.get("primary_view"):
             primary.restore_view(snapshot["primary_view"])
             primary.save_view()
-        if self.scanner is not None:
-            self.scanner.apply_state(snapshot.get("scanner"))
 
     def delete(self, name):
         if name == "默认" or name == self.active:

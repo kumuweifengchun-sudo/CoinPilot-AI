@@ -9,7 +9,7 @@ from PyQt6.QtWidgets import QComboBox, QHBoxLayout, QLabel, QPushButton, QScroll
 from coinpilot_ai.ai.context import WorkspaceSnapshot
 from coinpilot_ai.ai.engine import AiChatService
 from coinpilot_ai.ai.events import AiEvent
-from coinpilot_ai.ai.models import Item, PinKind, validate_payload
+from coinpilot_ai.ai.models import Item, JsonValue, PinKind, validate_payload
 from coinpilot_ai.ai.presets import PRESETS, Preset
 from coinpilot_ai.ai.providers.base import ProviderConfig
 from coinpilot_ai.application.service import CockpitService
@@ -21,7 +21,7 @@ from coinpilot_ai.indicators.models import IndicatorInstance
 from coinpilot_ai.indicators.validation import instance_record
 from coinpilot_ai.ui.qt import require
 from coinpilot_ai.ui.theme import SPACING_SM, SPACING_XS
-from .ai_cells import AiIndicatorDraftCard, AiMessageCell, AiOrderDraftCard, AiToolCard
+from .ai_cells import AiActionProposalCard, AiIndicatorDraftCard, AiMessageCell, AiOrderDraftCard, AiToolCard
 
 
 class ChatInput(QTextEdit):
@@ -78,11 +78,13 @@ class AiChatPanel(QWidget):
         self.regenerate_button.clicked.connect(self.regenerate)
         header.addWidget(self.regenerate_button)
         root.addLayout(header)
-        self.context_source = QComboBox()
-        self.context_source.setToolTip("对话按交易账户或手动账本隔离；切换会停止当前请求")
-        self.context_source.currentIndexChanged.connect(
-            lambda: self.business.select_review_book(str(self.context_source.currentData() or "")))
-        root.addWidget(self.context_source)
+        self.permission_mode = QComboBox()
+        self.permission_mode.setToolTip("AI 权限模式：Plan 仅建议草稿；Co-pilot 一键审批云端执行；Autonomous 风控保护下全自主云端执行")
+        self.permission_mode.addItem("模式 · Plan 规划建议", "plan")
+        self.permission_mode.addItem("模式 · Co-pilot 确认执行", "copilot")
+        self.permission_mode.addItem("模式 · Autonomous 全自主执行", "autonomous")
+        self.permission_mode.currentIndexChanged.connect(self.choose_permission_mode)
+        root.addWidget(self.permission_mode)
         self.providers = QComboBox()
         self.providers.currentIndexChanged.connect(self.choose_provider)
         root.addWidget(self.providers)
@@ -146,7 +148,7 @@ class AiChatPanel(QWidget):
         self.reload()
 
     def business_changed(self, kind: str) -> None:
-        if kind in ("environment", "ai_settings", "manual"):
+        if kind in ("environment", "ai_settings"):
             self.reload()
 
     def _run(self, operation: Callable[[], object]) -> None:
@@ -181,14 +183,10 @@ class AiChatPanel(QWidget):
             self.render_timer.stop()
             return
         key = (chat.scope, chat.conversation.id)
-        self.context_source.blockSignals(True)
-        self.context_source.clear()
-        self.context_source.addItem("对话范围 · 当前交易账户", "")
-        for book in self.business.manual_ledger.books():
-            self.context_source.addItem(f"手动账本 · {book['name']} / {book['account']}", book["id"])
-        book_id = chat.scope.removeprefix("manual:") if chat.scope.startswith("manual:") else ""
-        self.context_source.setCurrentIndex(max(0, self.context_source.findData(book_id)))
-        self.context_source.blockSignals(False)
+        self.permission_mode.blockSignals(True)
+        self.permission_mode.setCurrentIndex(max(0, self.permission_mode.findData(self.business.ai_permission_mode)))
+        self.permission_mode.setEnabled(not chat.running)
+        self.permission_mode.blockSignals(False)
         if self._shown is not None and self._shown != key:
             self._drafts[self._shown] = self.input.toPlainText()
             self.input.setPlainText(self._drafts.get(key, ""))
@@ -309,13 +307,20 @@ class AiChatPanel(QWidget):
                 self._run(lambda: self.preview_indicator(source, scope, conversation))
             cell = AiIndicatorDraftCard(item.payload, preview)
         elif item.kind == "order_draft":
-            draft = OrderDraft.from_ai(item.payload.get("draft"))
             scope = self.chat.scope if self.chat is not None else ""
             conversation_id = self.chat.conversation.id if self.chat is not None else ""
             def load(value: OrderDraft) -> None:
                 if self.chat is not None and self.business.scope == scope and self.chat.conversation.id == conversation_id:
                     self.draft_ready.emit(value)
-            cell = AiOrderDraftCard(draft, load)
+            if item.payload.get("proposal") is True:
+                def approve(prop: dict[str, JsonValue]) -> dict[str, object]:
+                    if self.chat is None or self.business.scope != scope:
+                        raise ValueError("当前交易环境已变化，提案已失效")
+                    return self.business.execute_copilot_proposal(prop)
+                cell = AiActionProposalCard(item.payload, approve, load)
+            else:
+                draft = OrderDraft.from_ai(item.payload.get("draft"))
+                cell = AiOrderDraftCard(draft, load)
         else:
             label = QLabel(item.text)
             label.setTextFormat(Qt.TextFormat.PlainText)
@@ -394,6 +399,20 @@ class AiChatPanel(QWidget):
                 cell.set_text(text)
         if at_bottom:
             bar.setValue(bar.maximum())
+
+    def choose_permission_mode(self, _index: int) -> None:
+        raw = self.permission_mode.currentData()
+        if raw not in ("plan", "copilot", "autonomous"):
+            return
+        def apply_mode() -> None:
+            self.business.set_ai_permission_mode(raw)
+        self._run(apply_mode)
+        labels = {
+            "plan": "Plan（仅分析与生成草稿）",
+            "copilot": "Co-pilot（生成提案待你一键批准执行）",
+            "autonomous": "Autonomous（风控与急停保护下全自主执行）",
+        }
+        self.feedback.setText(f"AI 权限模式已切换为：{labels[raw]}")
 
     def choose_provider(self, _index: int) -> None:
         key = self.providers.currentData()

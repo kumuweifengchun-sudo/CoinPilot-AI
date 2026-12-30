@@ -117,6 +117,7 @@ function Get-Command {
 }
 try {
     & (Join-Path $PSScriptRoot 'scripts/release/build_installer.ps1') `
+        -Bump patch `
         -IsccPath (Join-Path $PSScriptRoot 'compiler.ps1')
     throw 'Expected build failure'
 } catch {

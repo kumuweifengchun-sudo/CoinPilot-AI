@@ -2,15 +2,18 @@
 
 from decimal import Decimal
 
-from PyQt6.QtCore import QRectF, Qt
-from PyQt6.QtGui import QColor, QPainter
+from typing import override
+
+from PyQt6.QtCore import QPointF, QRectF, Qt
+from PyQt6.QtGui import QColor, QMouseEvent, QPainter
 from PyQt6.QtWidgets import (
     QAbstractSpinBox, QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
     QPushButton, QScrollArea, QSizePolicy, QSpinBox, QVBoxLayout, QWidget,
 )
 
 from coinpilot_ai.ui.qt import require
-from coinpilot_ai.core.config import DEFAULT_CONFIG, PROXY_LABELS, SOURCE_LABELS, normalize_hotkey, normalize_proxy_host, normalize_symbol
+from coinpilot_ai.core.config import (DEFAULT_CONFIG, PROXY_LABELS, SOURCE_LABELS, display_symbol,
+                                      normalize_hotkey, normalize_proxy_host, normalize_symbol)
 from coinpilot_ai.desktop.visuals import Quote, draw_ticker, ticker_size
 from coinpilot_ai.ui.typography import font, render_hints
 from coinpilot_ai.ui.icons import icon, set_button_icon
@@ -47,6 +50,79 @@ class Preview(QWidget):
         painter.end()
 
 
+class _DragGrip(QWidget):
+    """6 点圆点拖拽把手：按住上下拖动实时调整币种顺序。"""
+
+    def __init__(self, dialog: "SettingsDialog", row_index: int, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._dialog = dialog
+        self.row_index = row_index
+        self._dragging = False
+        self._hovered = False
+        self.setFixedSize(26, 30)
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.setToolTip("按住上下拖动调整币种顺序")
+        self.setAccessibleName(f"拖动排序 {row_index + 1}")
+
+    @override
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    @override
+    def leaveEvent(self, a0) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(a0)
+
+    @override
+    def paintEvent(self, a0) -> None:
+        painter = QPainter(self)
+        render_hints(painter)
+        painter.setPen(Qt.PenStyle.NoPen)
+        dot_color = color("accent") if (self._dragging or self._hovered) else color("text_muted")
+        painter.setBrush(QColor(dot_color))
+        cx, cy = self.width() / 2.0, self.height() / 2.0
+        for dx in (-3.0, 3.0):
+            for dy in (-5.0, 0.0, 5.0):
+                painter.drawEllipse(QPointF(cx + dx, cy + dy), 1.4, 1.4)
+        painter.end()
+
+    @override
+    def mousePressEvent(self, a0: QMouseEvent | None) -> None:
+        event = require(a0)
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = True
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            self._dialog._begin_symbol_drag(self.row_index)
+            self.update()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    @override
+    def mouseMoveEvent(self, a0: QMouseEvent | None) -> None:
+        event = require(a0)
+        if self._dragging and (event.buttons() & Qt.MouseButton.LeftButton):
+            self._dialog._update_symbol_drag(event.globalPosition().toPoint().y())
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    @override
+    def mouseReleaseEvent(self, a0: QMouseEvent | None) -> None:
+        event = require(a0)
+        if self._dragging and event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = False
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+            self._dialog._end_symbol_drag()
+            self.update()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+
 class SettingsDialog(QDialog):
     def __init__(self, owner, parent=None, *, embedded=False):
         super().__init__(parent or owner)
@@ -57,6 +133,9 @@ class SettingsDialog(QDialog):
         self.draft = owner.config.copy()
         self.symbol_edits = []
         self.decimal_spins = []
+        self.symbol_rows: list[QFrame] = []
+        self.symbol_drag_handles: list[_DragGrip] = []
+        self._dragging_symbol_index: int | None = None
         self.number_inputs = {}
         self._card_icons = []
         self._full_text_size = self.draft["text_size"]
@@ -72,7 +151,7 @@ class SettingsDialog(QDialog):
         area = require(self.screen()).availableGeometry()
         self.resize(min(400, area.width() - 32), min(560, area.height() - 64))
 
-    def _card(self, layout, title, toggle=None, extra_toggle=None):
+    def _card(self, layout, title, toggle=None, extra_toggle=None, *, stretch: int = 0):
         frame = QFrame()
         frame.setObjectName("card")
         body = QVBoxLayout(frame)
@@ -83,7 +162,7 @@ class SettingsDialog(QDialog):
         heading = QHBoxLayout()
         accent = QLabel()
         accent.setFixedSize(16, 16)
-        name = {"币种与数据源": "chart-candlestick", "外观设置": "sliders-horizontal", "常规设置": "settings", "网络代理": "activity"}.get(title, "settings")
+        name = {"币种与数据源": "chart-candlestick", "外观设置": "sliders-horizontal", "常规与更新": "settings", "常规设置": "settings", "网络代理": "activity"}.get(title, "settings")
         accent.setPixmap(icon(name, "@text_secondary").pixmap(16, 16))
         self._card_icons.append((accent, name))
         heading.addWidget(accent)
@@ -94,7 +173,10 @@ class SettingsDialog(QDialog):
         if toggle is not None:
             heading.addWidget(toggle)
         body.addLayout(heading)
-        layout.addWidget(frame)
+        if isinstance(layout, QHBoxLayout):
+            layout.addWidget(frame, stretch or 1)
+        else:
+            layout.addWidget(frame)
         return body
 
     def _build_ui(self):
@@ -130,30 +212,63 @@ class SettingsDialog(QDialog):
         header.addWidget(badge, 0, Qt.AlignmentFlag.AlignVCenter)
         body.addLayout(header)
 
+        top_cards_host: QHBoxLayout | QVBoxLayout = body
+        if self.embedded:
+            top_pair = QHBoxLayout()
+            top_pair.setContentsMargins(0, 0, 0, 0)
+            top_pair.setSpacing(SPACING_SM)
+            body.addLayout(top_pair)
+            top_cards_host = top_pair
+
         self.source_combo = QComboBox()
         for source, label in SOURCE_LABELS.items():
             self.source_combo.addItem(label, source)
         self.source_combo.setCurrentIndex(self.source_combo.findData(self.draft.get("price_source", "auto")))
         self.source_combo.setAccessibleName("行情数据源")
         self.source_combo.setToolTip("均为永续合约报价；自动模式按 Binance、OKX、Bybit 顺序尝试")
-        coins = self._card(body, "币种与数据源", toggle=self.source_combo)
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(SPACING_SM)
-        grid.setVerticalSpacing(SPACING_SM)
-        for column, text in enumerate(("序号", "交易对", "小数位")):
-            label = QLabel(text)
-            label.setObjectName("muted")
-            grid.addWidget(label, 0, column)
-        grid.setColumnStretch(1, 1)
+        coins = self._card(top_cards_host, "币种与数据源", toggle=self.source_combo)
+        header_row = QHBoxLayout()
+        header_row.setContentsMargins(6, 0, 6, 0)
+        header_row.setSpacing(SPACING_SM)
+        grip_head = QLabel("排序")
+        grip_head.setObjectName("muted")
+        grip_head.setFixedWidth(26)
+        idx_head = QLabel("序号")
+        idx_head.setObjectName("muted")
+        idx_head.setFixedWidth(26)
+        sym_head = QLabel("币种（默认 USDT · 拖动左侧把手排序）")
+        sym_head.setObjectName("muted")
+        dec_head = QLabel("小数位")
+        dec_head.setObjectName("muted")
+        dec_head.setFixedWidth(56)
+        header_row.addWidget(grip_head)
+        header_row.addWidget(idx_head)
+        header_row.addWidget(sym_head, 1)
+        header_row.addWidget(dec_head)
+        coins.addLayout(header_row)
+
+        rows_layout = QVBoxLayout()
+        rows_layout.setContentsMargins(0, 0, 0, 0)
+        rows_layout.setSpacing(6)
         for i in range(1, 4):
+            row_idx = i - 1
+            row_frame = QFrame()
+            row_frame.setObjectName("symbolRow")
+            row_frame.setProperty("dragging", False)
+            row_box = QHBoxLayout(row_frame)
+            row_box.setContentsMargins(6, 4, 6, 4)
+            row_box.setSpacing(SPACING_SM)
+
+            grip = _DragGrip(self, row_idx, row_frame)
             index = QLabel(f"0{i}")
             index.setObjectName("index")
-            edit = QLineEdit(self.draft[f"symbol{i}"])
-            edit.setPlaceholderText("例如 BTCUSDT")
-            edit.setToolTip("统一填写 BTCUSDT 等合约交易对，系统会自动转换各交易所代码")
+            index.setFixedWidth(26)
+            edit = QLineEdit(display_symbol(self.draft[f"symbol{i}"]))
+            edit.setPlaceholderText("例如 BTC、ETH、ZEC")
+            edit.setToolTip("直接输入币种名称（如 BTC、ZEC），系统默认按 USDT 永续处理；也兼容 BTCUSDT")
             edit.setMaxLength(30)
             edit.setAccessibleName(f"交易对 {i}")
-            edit.editingFinished.connect(lambda edit=edit: edit.setText(edit.text().strip().upper()))
+            edit.editingFinished.connect(lambda edit=edit: edit.setText(display_symbol(edit.text())))
             edit.textChanged.connect(self._refresh_preview)
             spin = QSpinBox()
             spin.setRange(0, 8)
@@ -162,18 +277,26 @@ class SettingsDialog(QDialog):
             spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
             spin.setAccessibleName(f"交易对 {i} 小数位")
             spin.valueChanged.connect(self._refresh_preview)
+
+            row_box.addWidget(grip)
+            row_box.addWidget(index)
+            row_box.addWidget(edit, 1)
+            row_box.addWidget(spin)
+            rows_layout.addWidget(row_frame)
+
+            self.symbol_rows.append(row_frame)
+            self.symbol_drag_handles.append(grip)
             self.symbol_edits.append(edit)
             self.decimal_spins.append(spin)
-            grid.addWidget(index, i, 0)
-            grid.addWidget(edit, i, 1)
-            grid.addWidget(spin, i, 2)
-        coins.addLayout(grid)
+        coins.addLayout(rows_layout)
+        if self.embedded:
+            coins.addStretch(1)
 
         self.mini_check = QCheckBox("迷你模式")
         self.mini_check.setChecked(self.draft.get("mini_mode", True))
         self.mini_check.setToolTip("仅显示图标与价格，固定 12 像素字号；关闭后可调节完整模式字号")
         self.preview_check = QCheckBox("预览")
-        appearance = self._card(body, "外观设置", toggle=self.mini_check, extra_toggle=self.preview_check)
+        appearance = self._card(top_cards_host, "外观设置", toggle=self.mini_check, extra_toggle=self.preview_check)
         theme_row = QHBoxLayout()
         theme_label = QLabel("界面主题")
         self.theme_combo = QComboBox()
@@ -194,6 +317,8 @@ class SettingsDialog(QDialog):
         self.preview.setToolTip("示例行情；预览按可用空间缩放，保存后应用到桌面")
         self._number_input(appearance, "text_size", "字号", 8, 64, "像素", self.draft["text_size"])
         self._number_input(appearance, "bg_opacity", "背景不透明度", 0, 100, "%", round(self.draft["bg_opacity"] * 100))
+        if self.embedded:
+            appearance.addStretch(1)
         self.mini_check.toggled.connect(self._toggle_mini)
         self._toggle_mini(self.mini_check.isChecked())
 
@@ -201,7 +326,10 @@ class SettingsDialog(QDialog):
         self.cycle_check.setChecked(self.draft["cycle_enabled"])
         self.startup_check = QCheckBox("开机自启动")
         self.startup_check.setToolTip("登录 Windows 后自动启动；保存设置后生效，仅对当前用户有效")
-        behavior = self._card(body, "常规设置")
+        self.auto_update_check = QCheckBox("自动检查正式版更新")
+        self.auto_update_check.setChecked(self.draft.get("auto_check_updates", True))
+        self.auto_update_check.setToolTip("安装版启动后检查，之后每 6 小时检查；下载与退出安装由你决定")
+        behavior = self._card(body, "常规与更新", toggle=self.auto_update_check)
         toggles = QHBoxLayout()
         toggles.addWidget(self.startup_check)
         toggles.addSpacing(SPACING_SM)
@@ -223,10 +351,11 @@ class SettingsDialog(QDialog):
         shortcut_row.addWidget(self.hotkey_edit)
         behavior.addLayout(shortcut_row)
 
-        self.auto_update_check = QCheckBox("自动检查正式版更新")
-        self.auto_update_check.setChecked(self.draft.get("auto_check_updates", True))
-        self.auto_update_check.setToolTip("安装版启动后检查，之后每 6 小时检查；下载与退出安装由你决定")
-        updates = self._card(body, "软件更新", toggle=self.auto_update_check)
+        sep_line = QFrame()
+        sep_line.setObjectName("cardDivider")
+        sep_line.setFixedHeight(1)
+        behavior.addWidget(sep_line)
+
         from coinpilot_ai.core.version import VERSION
         update_row = QHBoxLayout()
         update_row.addWidget(QLabel(f"当前版本 {VERSION}"))
@@ -235,7 +364,7 @@ class SettingsDialog(QDialog):
         self.check_update_button.setAutoDefault(False)
         self.check_update_button.clicked.connect(self.owner.update_requested.emit)
         update_row.addWidget(self.check_update_button)
-        updates.addLayout(update_row)
+        behavior.addLayout(update_row)
 
         self.proxy_check = QCheckBox("启用代理")
         self.proxy_check.setChecked(self.draft.get("proxy_enabled", True))
@@ -261,7 +390,7 @@ class SettingsDialog(QDialog):
             self.proxy_check.toggled.connect(control.setEnabled)
             proxy_row.addWidget(control, 1 if control is self.proxy_host_edit else 0)
         proxy_card.addLayout(proxy_row)
-        hint = QLabel("行情、图标和软件更新使用此代理，保存后生效；关闭后直连。")
+        hint = QLabel("行情、交易和软件更新默认优先通过云端后端中转（免代理），此项默认关闭；如需直连外部服务可手动启用，保存后生效。")
         hint.setObjectName("muted")
         hint.setWordWrap(True)
         proxy_card.addWidget(hint)
@@ -345,13 +474,71 @@ class SettingsDialog(QDialog):
     def _toggle_cycle(self, enabled):
         self.number_inputs["cycle_interval"].setEnabled(enabled)
 
+    def _set_dragging_row(self, active_idx: int | None) -> None:
+        self._dragging_symbol_index = active_idx
+        for idx, row in enumerate(self.symbol_rows):
+            flag = active_idx == idx
+            if row.property("dragging") != flag:
+                row.setProperty("dragging", flag)
+                style = row.style()
+                if style is not None:
+                    style.unpolish(row)
+                    style.polish(row)
+                row.update()
+
+    def _begin_symbol_drag(self, index: int) -> None:
+        self._set_dragging_row(index)
+
+    def _update_symbol_drag(self, global_y: int) -> None:
+        current = self._dragging_symbol_index
+        if current is None or not self.symbol_rows:
+            return
+        centers = [row.mapToGlobal(row.rect().center()).y() for row in self.symbol_rows]
+        target = min(range(len(centers)), key=lambda idx: abs(global_y - centers[idx]))
+        if target != current:
+            self.reorder_symbol(current, target)
+            self._set_dragging_row(target)
+
+    def _end_symbol_drag(self) -> None:
+        self._set_dragging_row(None)
+        self._refresh_preview()
+
+    def reorder_symbol(self, src_idx: int, dst_idx: int) -> None:
+        """将第 src_idx 行的币种与小数位移动到第 dst_idx 行。"""
+        count = len(self.symbol_edits)
+        if not (0 <= src_idx < count and 0 <= dst_idx < count) or src_idx == dst_idx:
+            return
+        entries = [(e.text(), s.value()) for e, s in zip(self.symbol_edits, self.decimal_spins)]
+        moved = entries.pop(src_idx)
+        entries.insert(dst_idx, moved)
+        for edit, spin, (text, dec) in zip(self.symbol_edits, self.decimal_spins, entries):
+            edit.blockSignals(True)
+            spin.blockSignals(True)
+            try:
+                edit.setText(text)
+                spin.setValue(dec)
+            finally:
+                edit.blockSignals(False)
+                spin.blockSignals(False)
+        self._refresh_preview()
+
+    def move_symbol(self, index: int, delta: int) -> None:
+        target = index + delta
+        if 0 <= index < len(self.symbol_edits) and 0 <= target < len(self.symbol_edits):
+            self.reorder_symbol(index, target)
+            self.symbol_edits[target].setFocus()
+
     def _refresh_preview(self, *_):
         if not hasattr(self, "preview"):
             return
         draft = self.draft.copy()
         draft["mini_mode"] = self.mini_check.isChecked()
         for i, (edit, spin) in enumerate(zip(self.symbol_edits, self.decimal_spins), 1):
-            draft[f"symbol{i}"] = edit.text().strip().upper()
+            raw = edit.text().strip().upper()
+            try:
+                draft[f"symbol{i}"] = normalize_symbol(raw)
+            except ValueError:
+                draft[f"symbol{i}"] = raw
             draft[f"decimals{i}"] = spin.value()
         for key, number in self.number_inputs.items():
             draft[key] = number.value() / 100 if key == "bg_opacity" else number.value()
@@ -413,6 +600,10 @@ class SettingsDialog(QDialog):
         if not self.embedded:
             return super().accept()
         self.draft = self.owner.config.copy()
+        for i, edit in enumerate(self.symbol_edits, 1):
+            edit.blockSignals(True)
+            edit.setText(display_symbol(self.draft[f"symbol{i}"]))
+            edit.blockSignals(False)
         self._message("设置已保存并生效")
 
     def reject(self):
@@ -421,7 +612,7 @@ class SettingsDialog(QDialog):
         self.draft = self.owner.config.copy()
         self._full_text_size = self.draft["text_size"]
         for i, (edit, spin) in enumerate(zip(self.symbol_edits, self.decimal_spins), 1):
-            edit.setText(self.draft[f"symbol{i}"])
+            edit.setText(display_symbol(self.draft[f"symbol{i}"]))
             spin.setValue(self.draft[f"decimals{i}"])
         self.mini_check.blockSignals(True)
         self.mini_check.setChecked(self.draft["mini_mode"])
@@ -471,17 +662,19 @@ class SettingsDialog(QDialog):
             "focus", "warning")}
         self.setStyleSheet(style_sheet() + """
             QDialog, QWidget#content { background: %(background)s; }
-            QLabel#pageTitle { color: %(text)s; font-size: 19px; font-weight: 600; }
-            QLabel#brandBadge { color: %(text)s; font-size: 9px; font-weight: 600;
-                border: 1px solid %(border_strong)s; border-radius: 5px;
-                background: %(surface_raised)s; padding: 4px 8px; }
-            QLabel#sectionAccent { background: %(accent)s; border-radius: 1px; }
-            QLabel#sectionTitle { font-size: 12px; font-weight: 600; color: %(text)s; }
-            QLabel#muted { color: %(text_muted)s; font-size: 10px; }
+            QLabel#pageTitle { color: %(text)s; font-size: 20px; font-weight: 600; }
+            QLabel#brandBadge { color: %(text_secondary)s; font-size: 10px; font-weight: 600;
+                border: 1px solid %(border_strong)s; border-radius: 6px;
+                background: %(surface_raised)s; padding: 4px 10px; }
+            QLabel#sectionAccent { background: %(accent)s; border-radius: 2px; }
+            QLabel#sectionTitle { font-size: 13px; font-weight: 600; color: %(text)s; }
+            QLabel#muted { color: %(text_muted)s; font-size: 12px; }
             QLabel#index { color: %(text_muted)s; font-weight: 600; }
-            QFrame#card { background: %(surface)s; border: 1px solid %(border)s; border-radius: 9px; }
+            QFrame#card { background: %(surface)s; border: 1px solid %(border)s; border-radius: 10px; }
+            QFrame#symbolRow { background: transparent; border: 1px solid transparent; border-radius: 7px; }
+            QFrame#symbolRow[dragging="true"] { background: %(surface_hover)s; border: 1px solid %(accent)s; border-radius: 7px; }
             QWidget#footer { background: %(surface)s; border-top: 1px solid %(border)s; }
-            QLabel#feedback { color: %(warning)s; font-size: 11px; padding: 4px 0; }
+            QLabel#feedback { color: %(warning)s; font-size: 12px; padding: 4px 0; }
             QPushButton#quiet { background: transparent; border-color: transparent;
                 color: %(text_secondary)s; padding-left: 0; padding-right: 0; }
             QPushButton#quiet:hover { color: %(text)s; }

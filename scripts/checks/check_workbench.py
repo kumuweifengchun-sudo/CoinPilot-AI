@@ -6,7 +6,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from PyQt6.QtCore import QCoreApplication, QTimer
 from coinpilot_ai.core.config import DEFAULT_CONFIG
-from coinpilot_ai.integrations.okx import OkxClient
+from coinpilot_ai.integrations.backend import CloudBackendClient, PublicMarketApi
 from coinpilot_ai.integrations.transport import JsonTransport
 from coinpilot_ai.market.candles import CandleStream
 
@@ -18,7 +18,7 @@ def main():
     app = QCoreApplication([])
     transport = JsonTransport()
     transport.set_proxy(dict(DEFAULT_CONFIG, proxy_enabled=not args.direct))
-    api = OkxClient(transport)
+    api = PublicMarketApi(transport, CloudBackendClient(transport))
     outstanding, failures = {"instruments", "candles", "history", "ticker", "candle_ws"}, []
     def done(name, rows, error):
         if error:

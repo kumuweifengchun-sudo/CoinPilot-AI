@@ -1,7 +1,8 @@
 """交易和行情的纯数据规则，所有金额与合约数量均使用 Decimal。"""
 import re
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_FLOOR
 
 
 def number(value, name="数值", *, positive=False):
@@ -16,10 +17,18 @@ def number(value, name="数值", *, positive=False):
 
 def instrument_id(value):
     value = value.strip().upper()
-    if re.fullmatch(r"[A-Z0-9]+USDT", value):
+    if re.fullmatch(r"[A-Z0-9]+[-/]USDT", value):
+        value = re.split(r"[-/]", value, maxsplit=1)[0] + "-USDT-SWAP"
+    elif re.fullmatch(r"[A-Z0-9]+USDT", value):
         value = value[:-4] + "-USDT-SWAP"
-    if not re.fullmatch(r"[A-Z0-9]+-USDT-SWAP", value):
-        raise ValueError("仅支持 OKX USDT 永续，例如 BTC-USDT-SWAP")
+    elif (
+        re.fullmatch(r"(?=[A-Z0-9]*[A-Z])[A-Z0-9]{1,20}", value)
+        and value not in ("USDT", "USDC", "USD")
+        and not value.endswith("USDC")
+    ):
+        value = value + "-USDT-SWAP"
+    if not re.fullmatch(r"[A-Z0-9]+-USDT-SWAP", value) or value.startswith("USDT-"):
+        raise ValueError("仅支持 OKX USDT 永续，例如 PEPE、PEPEUSDT 或 PEPE-USDT-SWAP")
     return value
 
 
@@ -28,6 +37,90 @@ def aligned(value, step, name):
     if value % step:
         raise ValueError(f"{name}必须是 {step} 的整数倍")
     return value
+
+
+def contract_unit(spec: Mapping[str, object]) -> Decimal:
+    return number(spec["ctVal"], "合约面值", positive=True) * number(spec.get("ctMult") or "1", "合约乘数", positive=True)
+
+
+def contracts_to_notional(contracts: object, price: object, spec: Mapping[str, object]) -> Decimal:
+    return abs(number(contracts, "合约张数")) * contract_unit(spec) * number(price, "参考价格", positive=True)
+
+
+def min_notional_usdt(price: object, spec: Mapping[str, object]) -> Decimal:
+    return number(spec["minSz"], "最小张数", positive=True) * contract_unit(spec) * number(price, "参考价格", positive=True)
+
+
+def notional_to_contracts(notional_usdt: object, price: object, spec: Mapping[str, object]) -> Decimal:
+    """按 Decimal 将名义仓位（USDT）向下取整换算为符合 lotSz 与 minSz 的合约张数。"""
+    notional = number(notional_usdt, "名义仓位(U)", positive=True)
+    ref_price = number(price, "参考价格", positive=True)
+    unit = contract_unit(spec)
+    lot = number(spec["lotSz"], "数量步长", positive=True)
+    minimum = number(spec["minSz"], "最小张数", positive=True)
+    contracts = (notional / (ref_price * unit) / lot).to_integral_value(rounding=ROUND_FLOOR) * lot
+    if contracts < minimum:
+        min_u = minimum * unit * ref_price
+        raise ValueError(f"名义仓位 {notional:,.2f} U 低于最小下单额（约 {min_u:,.2f} U）")
+    return contracts
+
+
+def format_notional_u(value: object) -> str:
+    if value in (None, ""):
+        return "—"
+    try:
+        amount = abs(number(value, "名义仓位"))
+    except ValueError:
+        return "—"
+    return f"{amount:,.2f} U"
+
+
+def _opt_decimal(value: object) -> Decimal | None:
+    if value in (None, ""):
+        return None
+    try:
+        return number(value, "账户余额")
+    except ValueError:
+        return None
+
+
+def account_balance_metrics(balance: Mapping[str, object]) -> tuple[Decimal | None, Decimal | None, Decimal | None]:
+    """从 OKX 账户余额或云端状态摘要提取 (总权益, 可用余额, 未实现盈亏)，兼容单币种模式 details 回退。"""
+    usdt_detail: Mapping[str, object] = {}
+    raw_details = balance.get("details")
+    if isinstance(raw_details, list):
+        for entry in raw_details:
+            if isinstance(entry, Mapping) and str(entry.get("ccy") or "").strip().upper() == "USDT":
+                usdt_detail = entry
+                break
+
+    total_eq = (
+        _opt_decimal(balance.get("totalEq"))
+        if balance.get("totalEq") not in (None, "")
+        else _opt_decimal(balance.get("total_eq"))
+    )
+    if total_eq is None:
+        total_eq = _opt_decimal(usdt_detail.get("eq"))
+    if total_eq is None:
+        total_eq = _opt_decimal(usdt_detail.get("cashBal"))
+
+    avail_eq = (
+        _opt_decimal(balance.get("availEq"))
+        if balance.get("availEq") not in (None, "")
+        else _opt_decimal(balance.get("avail_eq"))
+    )
+    if avail_eq is None:
+        avail_eq = _opt_decimal(usdt_detail.get("availBal"))
+    if avail_eq is None:
+        avail_eq = _opt_decimal(usdt_detail.get("availEq"))
+    if avail_eq is None:
+        avail_eq = _opt_decimal(usdt_detail.get("cashBal"))
+
+    upl = _opt_decimal(balance.get("upl"))
+    if upl is None:
+        upl = _opt_decimal(usdt_detail.get("upl"))
+
+    return total_eq, avail_eq, upl
 
 
 @dataclass

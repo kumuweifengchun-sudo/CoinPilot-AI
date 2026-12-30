@@ -109,8 +109,6 @@ class PriceStream(QObject):
             self.last_ping_at = now
             if self.source == "okx":
                 self.socket.sendTextMessage("ping")
-            elif self.source == "bybit":
-                self.socket.sendTextMessage('{"op":"ping"}')
             else:
                 self.socket.ping()
 

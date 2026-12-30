@@ -21,10 +21,13 @@ from coinpilot_ai.indicators.runtime.result import IndicatorResultMetadata
 
 
 class CandleStream(QObject):
-    def __init__(self, proxy, receive, status, parent=None, socket_factory=None):
+    def __init__(self, proxy, receive, status, parent=None, socket_factory=None, *,
+                 url_provider=None, live_label_provider=None):
         super().__init__(parent)
         self.proxy, self.receive, self.status = proxy, receive, status
         self.socket_factory = socket_factory or (lambda: QWebSocket(parent=self))
+        self.url_provider = url_provider or (lambda: "wss://ws.okx.com:8443/ws/v5/business")
+        self.live_label_provider = live_label_provider or (lambda: "实时")
         self.socket = None
         self.pair = None
         self.closed = False
@@ -60,7 +63,7 @@ class CandleStream(QObject):
         self.last_message = self.last_ping = time.monotonic()
         self.status("重连中")
         self.watchdog.start()
-        socket.open(QUrl("wss://ws.okx.com:8443/ws/v5/business"))
+        socket.open(QUrl(self.url_provider()))
 
     def connected(self, socket, pair):
         if socket is self.socket:
@@ -88,7 +91,7 @@ class CandleStream(QObject):
         self.last_message = time.monotonic()
         self.failures = 0
         self.receive(pair, rows)
-        self.status("实时")
+        self.status(self.live_label_provider())
 
     def check(self):
         now = time.monotonic()
@@ -180,13 +183,6 @@ class ChartFeed(QObject):
         protected.update(key[0] for key in self.pending)
         protected.update(self.repairs)
         protected.update(self.view_windows)
-        for _, rule in s.rules():
-            if rule.get("enabled", True):
-                protected.update((rule["instrument"], condition.get("bar", "15m"))
-                                 for condition in rule.get("conditions", [])
-                                 if condition["metric"] in ("volume_ratio", "indicator"))
-                if rule.get("trigger") == "bar":
-                    protected.add((rule["instrument"], rule.get("trigger_bar", "1m")))
         inactive = [pair for pair in self.recent_pairs if pair not in protected]
         for pair in inactive[:-self.INACTIVE_PAIR_LIMIT]:
             self.recent_pairs.pop(pair, None)
@@ -232,7 +228,7 @@ class ChartFeed(QObject):
             dropped += removed
         return start, dropped
 
-    def indicator(self, series, spec):
+    def indicator(self, series, spec, *, allow_stale: bool = False):
         from coinpilot_ai.market.indicators import IndicatorState, IndicatorResult
         instance = runtime_instance(spec, self.service.indicator_catalog)
         pair = series.pair
@@ -280,6 +276,8 @@ class ChartFeed(QObject):
                 self.indicators_changed.emit(pair)
                 self.service.updated.emit("indicators")
             self.indicator_pending[pending] = self.service.compute.submit(build, ready)
+        if allow_stale and cached is not None:
+            return cached[1].result
         definition = self.service.indicator_catalog.resolve(instance.definition, instance.definition_revision)
         return IndicatorResult(definition.name, (), {}, (), definition.id, definition.revision,
                                IndicatorResultMetadata({out.id: out.type for out in definition.outputs}, pair[1]))
@@ -352,11 +350,30 @@ class ChartFeed(QObject):
             self.stream_versions.pop(key, None)
         return removed
 
+    def _ws_url(self) -> str:
+        backend = getattr(self.service, "backend", None)
+        if backend is not None and getattr(backend, "configured", False):
+            return backend.ws_url("business")
+        return "wss://ws.okx.com:8443/ws/v5/business"
+
+    def _ws_live_label(self) -> str:
+        backend = getattr(self.service, "backend", None)
+        if backend is not None and getattr(backend, "configured", False):
+            return "云端实时"
+        return "实时"
+
     def activate(self):
         if self.service.closed:
             return
         if self.stream is None:
-            self.stream = CandleStream(self.service.market.proxy, self.receive, self.status, self)
+            self.stream = CandleStream(
+                self.service.market.proxy,
+                self.receive,
+                self.status,
+                self,
+                url_provider=self._ws_url,
+                live_label_provider=self._ws_live_label,
+            )
         self.stream.select((self.service.selected, self.service.bar))
         wanted = (set(getattr(self.service, "chart_pairs", set())) |
                   set(getattr(self.service, "indicator_pairs", set())) | set(self.view_windows)) - {(self.service.selected, self.service.bar)}
@@ -368,8 +385,14 @@ class ChartFeed(QObject):
                 self.pair_status.pop(pair, None)
         for pair in wanted:
             if pair not in self.extra_streams:
-                stream = CandleStream(self.service.market.proxy, self.receive,
-                                      lambda value, p=pair: self.status_for(p, value), self)
+                stream = CandleStream(
+                    self.service.market.proxy,
+                    self.receive,
+                    lambda value, p=pair: self.status_for(p, value),
+                    self,
+                    url_provider=self._ws_url,
+                    live_label_provider=self._ws_live_label,
+                )
                 self.extra_streams[pair] = stream
                 stream.select(pair)
 
@@ -398,6 +421,7 @@ class ChartFeed(QObject):
         additions = {}
         changed = False
         accepted = []
+        changed_first = changed_last = None
         for row in rows:
             row = candle(row)
             stamp = row[0]
@@ -421,6 +445,8 @@ class ChartFeed(QObject):
                 ordered[index] = row
                 first = min(first, index)
             changed = True
+            changed_first = stamp if changed_first is None else min(changed_first, stamp)
+            changed_last = stamp if changed_last is None else max(changed_last, stamp)
         if persist:
             self._cache_rows(pair, accepted)
         # 按插入位置成组拷贝，追加/前补各只移动一次列表；不对全部历史排序。
@@ -444,15 +470,20 @@ class ChartFeed(QObject):
             self.revisions[pair] = self.revisions.get(pair, 0) + 1
             series = self.series.get(pair)
             if series is not None:
-                series.update(ordered, first, structural=structural, dropped=dropped)
+                series.update(ordered, first, structural=structural, dropped=dropped,
+                              changed_first=changed_first, changed_last=changed_last)
+        freshness_changed = False
         if fresh and ordered and rows and int(rows[-1][0]) >= int(ordered[-1][0]) and pair not in self.repairs:
             latest = int(ordered[-1][0]) / 1000
             if latest-5 <= time.time() <= shift(int(ordered[-1][0]), pair[1])/1000+30:
                 s.candle_times[pair] = time.time()
+                freshness_changed = True
             else:
+                freshness_changed = pair in s.candle_times
                 s.candle_times.pop(pair, None)
         self.prune_inactive()
-        s.updated.emit("candles")
+        if changed or freshness_changed:
+            s.updated.emit("candles")
 
     def fetch(self, inst, bar, *, older=False, _cached=False, _startup=False):
         s, pair = self.service, (inst, bar)
@@ -617,7 +648,9 @@ class ChartFeed(QObject):
             self.pending.discard(key)
             stamps = self.raw_index(pair)[2]
             if not error and cached:
-                self.merge(pair, [row for row in cached if row[0] not in stamps], persist=False)
+                additions = [row for row in cached if row[0] not in stamps]
+                if additions:
+                    self.merge(pair, additions, persist=False)
             self._fetch_range(pair, begin, end, interval)
         self.service.io.submit(lambda: self.service.market_cache.range(*pair, cache_begin, cache_end), loaded)
 
@@ -652,8 +685,12 @@ class ChartFeed(QObject):
                 self.history_state[pair] = "历史加载失败 · 点击重试"
                 self.service.updated.emit("chart_status")
                 return
-            self.history_state[pair] = "" if data else "该时间范围无可用 K 线"
-            self.merge(pair, data, started=started)
+            if data:
+                self.history_state[pair] = ""
+                self.merge(pair, data, started=started)
+            else:
+                self.history_state[pair] = "该时间范围无可用 K 线"
+                self.service.updated.emit("chart_status")
         self.service.api.get("/api/v5/market/history-candles", done,
             {"instId": pair[0], "bar": pair[1], "after": str(int(after)), "limit": "300"})
 

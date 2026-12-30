@@ -1,6 +1,6 @@
 """由定义描述驱动的指标 Pane，与主图共享时间轴、缩放和十字光标。"""
 import math
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, override
 
@@ -133,9 +133,13 @@ class IndicatorStrip(QWidget):
             xlegend += painter.fontMetrics().horizontalAdvance(text) + 16
         painter.restore()
         bounds = self.plot_bounds()
-        start, end = self.canvas.visible()
+        r_times = result.times
+        left_time = self.canvas.left_time if self.canvas.left_time is not None else self.canvas.times[0]
+        span = self.canvas.count * self.canvas.interval
+        r_start = max(0, bisect_left(r_times, left_time) - 1) if r_times else 0
+        r_end = min(len(r_times), bisect_right(r_times, left_time + span) + 1) if r_times else 0
         numbers = [value for plot in plots if plot.type in ("line", "histogram")
-                   for value in result.outputs.get(plot.output, ())[start:end] if value is not None]
+                   for value in result.outputs.get(plot.output, ())[r_start:r_end] if value is not None]
         numbers.extend(definition.pane.scale.levels)
         numbers.extend(plot.value for plot in plots if plot.value is not None)
         if any(plot.type == "histogram" for plot in plots):
@@ -154,7 +158,7 @@ class IndicatorStrip(QWidget):
         if maximum == minimum:
             maximum, minimum = maximum + 1, minimum - 1
         def x_at(index: int) -> float:
-            return bounds.left() + (self.canvas.times[index] - self.canvas.left_time + self.canvas.render_interval / 2) / self.canvas.interval / self.canvas.count * bounds.width()
+            return bounds.left() + (r_times[index] - left_time + self.canvas.render_interval / 2) / self.canvas.interval / self.canvas.count * bounds.width()
         def y_at(value: float) -> float:
             return bounds.bottom() - (value - minimum) / (maximum - minimum) * bounds.height()
         painter.save()
@@ -164,8 +168,8 @@ class IndicatorStrip(QWidget):
             painter.drawLine(QPointF(bounds.left(), y_at(level)), QPointF(bounds.right(), y_at(level)))
         painter.restore()
         for plot in plots:
-            draw_plot(painter, plot, result.outputs.get(plot.output, ()), self.canvas.times,
-                      start=start, end=end, x_at=x_at, y_at=y_at, bounds=bounds, style=instance.plots[plot.id],
+            draw_plot(painter, plot, result.outputs.get(plot.output, ()), r_times,
+                      start=r_start, end=r_end, x_at=x_at, y_at=y_at, bounds=bounds, style=instance.plots[plot.id],
                       bar=self.canvas.render_bar, bar_width=max(1., bounds.width() / self.canvas.count * .64))
         if self.crosshair_time is not None and self.canvas.left_time is not None:
             x = bounds.left() + (self.crosshair_time - self.canvas.left_time) / (self.canvas.count * self.canvas.interval) * bounds.width()

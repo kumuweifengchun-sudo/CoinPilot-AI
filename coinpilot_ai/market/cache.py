@@ -1,4 +1,6 @@
 """主图、回放与回测共享的 SQLite 数值 K 线与已收盘覆盖区间。"""
+from collections.abc import Iterable, Mapping
+from decimal import Decimal, InvalidOperation
 import sqlite3
 import time
 from pathlib import Path
@@ -58,6 +60,10 @@ class MarketCache:
                 volume REAL NOT NULL, volume_ccy REAL NOT NULL, volume_quote REAL NOT NULL,
                 confirmed INTEGER NOT NULL, samples INTEGER NOT NULL,
                 PRIMARY KEY(instrument,base,bar,stamp)) WITHOUT ROWID""")
+            db.execute("""CREATE TABLE IF NOT EXISTS funding_rates (
+                instrument TEXT NOT NULL, stamp INTEGER NOT NULL, rate TEXT NOT NULL,
+                source TEXT NOT NULL, fetched REAL NOT NULL,
+                PRIMARY KEY(instrument,stamp)) WITHOUT ROWID""")
 
     def _segment(self, instrument, bar, begin, end, source):
         step = BARS[bar]*1000
@@ -213,6 +219,64 @@ class MarketCache:
                 segments.append({"begin": start, "end": stop, "source": source})
         return {"segments": segments, "gaps": list(self.gap_ranges(instrument, bar, begin, end))}
 
+    @staticmethod
+    def _parse_funding_row(row: object) -> tuple[int, str] | None:
+        if isinstance(row, Mapping):
+            raw_time = row.get("fundingTime")
+            raw_rate = row.get("realizedRate")
+            if raw_rate in (None, ""):
+                raw_rate = row.get("fundingRate")
+        elif isinstance(row, (tuple, list)) and len(row) >= 2:
+            raw_time, raw_rate = row[0], row[1]
+        else:
+            return None
+        if raw_time in (None, "") or raw_rate in (None, ""):
+            return None
+        try:
+            stamp = int(str(raw_time).strip())
+            rate = Decimal(str(raw_rate).strip())
+        except (TypeError, ValueError, InvalidOperation):
+            return None
+        if stamp <= 0 or not rate.is_finite():
+            return None
+        return stamp, str(rate)
+
+    def put_funding(self, instrument: str, rows: Iterable[object], source: str = "okx") -> int:
+        clean: list[tuple[int, str]] = []
+        for row in rows:
+            parsed = self._parse_funding_row(row)
+            if parsed is not None:
+                clean.append(parsed)
+        if not clean:
+            return 0
+        fetched = time.time()
+        sql = (
+            "INSERT INTO funding_rates VALUES(?,?,?,?,?) "
+            "ON CONFLICT(instrument,stamp) DO UPDATE SET "
+            "rate=excluded.rate,source=excluded.source,fetched=excluded.fetched "
+            "WHERE funding_rates.rate!=excluded.rate OR funding_rates.source!=excluded.source"
+        )
+        with self.db:
+            for stamp, rate in clean:
+                self.db.execute(sql, (instrument, stamp, rate, source, fetched))
+        return len(clean)
+
+    def funding_range(self, instrument: str, begin: int, end: int) -> list[tuple[int, Decimal]]:
+        rows = self.db.execute(
+            "SELECT stamp,rate FROM funding_rates WHERE instrument=? AND stamp BETWEEN ? AND ? ORDER BY stamp",
+            (instrument, int(begin), int(end)),
+        ).fetchall()
+        return [(int(stamp), Decimal(str(rate))) for stamp, rate in rows]
+
+    def funding_bounds(self, instrument: str) -> tuple[int, int] | None:
+        row = self.db.execute(
+            "SELECT MIN(stamp), MAX(stamp) FROM funding_rates WHERE instrument=?",
+            (instrument,),
+        ).fetchone()
+        if not row or row[0] is None or row[1] is None:
+            return None
+        return int(row[0]), int(row[1])
+
     def close(self):
         for db in self.connections:
             db.close()
@@ -244,6 +308,7 @@ class HistoryLoader(QObject):
         generation = self.generation
         step = BARS[bar]*1000
         visited = set()
+        cloud_tried = False
         def alive():
             return generation == self.generation and not self.service.closed
         def fail(error):
@@ -266,6 +331,22 @@ class HistoryLoader(QObject):
             if gap is None:
                 self.job = self.service.io.submit(lambda: self.cache.dataset(instrument, bar, begin, end, cancelled=lambda: not alive()), ready)
                 return
+            nonlocal cloud_tried
+            backend = getattr(self.service, "backend", None)
+            if not cloud_tried and backend is not None and getattr(backend, "configured", False):
+                cloud_tried = True
+                def cloud_received(rows, cloud_error):
+                    if not alive():
+                        return
+                    if not cloud_error and rows:
+                        def store_cloud():
+                            self.cache.put(instrument, bar, rows, source="cloud")
+                            return self.cache.first_gap(instrument, bar, begin, end)
+                        self.job = self.service.io.submit(store_cloud, checked)
+                        return
+                    checked(gap, None)
+                backend.candles(instrument, bar, begin, end, cloud_received, auto_fetch=True)
+                return
             cursor = min(shift(floor_time(end, bar, anchor=gap), bar), shift(gap, bar, 300))
             if cursor in visited:
                 fail("历史分页未前进，数据仍存在缺口")
@@ -287,3 +368,141 @@ class HistoryLoader(QObject):
             self.service.api.get("/api/v5/market/history-candles", received,
                                  {"instId": instrument, "bar": bar, "after": str(cursor), "limit": "300"})
         self.job = self.service.io.submit(lambda: self.cache.first_gap(instrument, bar, begin, end), checked)
+
+
+class FundingHistoryLoader(QObject):
+    """分页拉取并缓存 OKX 公开历史资金费率；到达交易所历史边界时返回全部可用数据。"""
+
+    finished = pyqtSignal(object, object)
+
+    def __init__(self, service, cache: MarketCache, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.service = service
+        self.cache = cache
+        self.generation = 0
+        self.active = False
+        self.job = None
+
+    def cancel(self) -> None:
+        self.generation += 1
+        self.active = False
+        if self.job is not None:
+            self.service.io.cancel(self.job)
+        self.job = None
+
+    def load(self, instrument: str, begin: int, end: int) -> None:
+        if begin > end:
+            raise ValueError("资金费率查询时间范围无效")
+        self.cancel()
+        self.active = True
+        generation = self.generation
+        visited: set[int] = set()
+        # 预留一个 8 小时缓冲，用于回测首期及套利滚动窗口预热。
+        target_begin = max(0, int(begin))
+        target_end = int(end)
+
+        def alive() -> bool:
+            return generation == self.generation and not self.service.closed
+
+        def finish_from_cache(error: str | None = None) -> None:
+            if not alive():
+                return
+            if error is not None:
+                self.active = False
+                self.finished.emit(None, error)
+                return
+
+            def read_rows() -> list[tuple[int, Decimal]]:
+                return self.cache.funding_range(instrument, target_begin, target_end)
+
+            def done(rows: object, read_err: object) -> None:
+                if not alive():
+                    return
+                self.active = False
+                self.finished.emit(rows, str(read_err) if read_err else None)
+
+            self.job = self.service.io.submit(read_rows, done)
+
+        def fetch_page(after: int | None) -> None:
+            if not alive():
+                return
+            params: dict[str, str] = {"instId": instrument, "limit": "100"}
+            if after is not None:
+                if after in visited or after <= target_begin:
+                    finish_from_cache()
+                    return
+                visited.add(after)
+                params["after"] = str(after)
+
+            def received(rows: object, err: object) -> None:
+                if not alive():
+                    return
+                if err:
+                    finish_from_cache(str(err))
+                    return
+                if not isinstance(rows, list) or not rows:
+                    finish_from_cache()
+                    return
+
+                def store_page() -> int | None:
+                    self.cache.put_funding(instrument, rows)
+                    stamps: list[int] = []
+                    for item in rows:
+                        parsed = MarketCache._parse_funding_row(item)
+                        if parsed is not None:
+                            stamps.append(parsed[0])
+                    if not stamps:
+                        return None
+                    oldest = min(stamps)
+                    return oldest if oldest > target_begin else None
+
+                def after_store(oldest: object, store_err: object) -> None:
+                    if not alive():
+                        return
+                    if store_err:
+                        finish_from_cache(str(store_err))
+                        return
+                    if isinstance(oldest, int) and oldest > target_begin:
+                        QTimer.singleShot(120, lambda: fetch_page(oldest))
+                    else:
+                        finish_from_cache()
+
+                self.job = self.service.io.submit(store_page, after_store)
+
+            self.service.api.get("/api/v5/public/funding-rate-history", received, params)
+
+        def check_cache() -> tuple[bool, int | None]:
+            bounds = self.cache.funding_bounds(instrument)
+            now_ms = int(time.time() * 1000)
+            recent_cutoff = min(target_end, now_ms - 8 * 3600000)
+            if bounds is not None and bounds[0] <= target_begin + 8 * 3600000 and bounds[1] >= recent_cutoff:
+                return True, None
+            start_after = target_end + 1 if target_end < now_ms else None
+            return False, start_after
+
+        def checked(state: object, err: object) -> None:
+            if not alive():
+                return
+            if err:
+                finish_from_cache(str(err))
+                return
+            if isinstance(state, tuple) and len(state) == 2 and state[0] is True:
+                finish_from_cache()
+            else:
+                cursor = state[1] if isinstance(state, tuple) and len(state) == 2 and isinstance(state[1], int) else None
+                backend = getattr(self.service, "backend", None)
+                if backend is not None and getattr(backend, "configured", False):
+                    def cloud_done(rows: object, cloud_err: object) -> None:
+                        if not alive():
+                            return
+                        if not cloud_err and isinstance(rows, list) and rows:
+                            def save_cloud() -> None:
+                                self.cache.put_funding(instrument, rows, source="cloud")
+                            self.job = self.service.io.submit(save_cloud, lambda _v, _e: finish_from_cache())
+                            return
+                        fetch_page(cursor)
+                    backend.funding_rates(instrument, target_begin, target_end, cloud_done, auto_fetch=True)
+                    return
+                fetch_page(cursor)
+
+        self.job = self.service.io.submit(check_cache, checked)

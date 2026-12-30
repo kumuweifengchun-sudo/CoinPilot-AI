@@ -9,10 +9,11 @@ import uuid
 
 from PyQt6.QtCore import QObject, Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (QApplication, QDialog, QHBoxLayout, QLabel, QMessageBox,
-                            QProgressBar, QPushButton, QTextEdit, QVBoxLayout)
+                            QProgressBar, QPushButton, QTextEdit, QVBoxLayout, QWidget)
 
+from coinpilot_ai.ui.common import divider, status_badge, surface_card
 from coinpilot_ai.ui.qt import require
-from coinpilot_ai.ui.theme import events, style_sheet
+from coinpilot_ai.ui.theme import SPACING_SM, events, style_sheet
 from .client import UpdateClient
 from coinpilot_ai.core.version import VERSION
 from coinpilot_ai.core.paths import resource_path
@@ -51,42 +52,71 @@ class UpdateDialog(QDialog):
         events.changed.connect(self.apply_theme)
         root = QVBoxLayout(self)
         if embedded:
+            root.setContentsMargins(20, 14, 24, 20)
+            root.setSpacing(12)
+        container = QWidget()
+        box = QVBoxLayout(container)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(12)
+        if embedded:
             title = QLabel("软件更新")
             title.setObjectName("title")
-            root.addWidget(title)
+            box.addWidget(title)
+            sub = QLabel("检查正式发行版、下载并校验安装包完整性。")
+            sub.setObjectName("pageSubtitle")
+            box.addWidget(sub)
+            box.addWidget(divider())
+
+        card, card_layout = surface_card(
+            "版本与发行说明",
+            badge=status_badge(f"v{VERSION}", "info"),
+        )
         self.version = QLabel(f"当前版本：{VERSION}")
-        root.addWidget(self.version)
+        self.version.setObjectName("cardTitle")
+        card_layout.addWidget(self.version)
         self.status = QLabel()
+        self.status.setObjectName("muted")
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
-        root.addWidget(self.status)
+        card_layout.addWidget(self.status)
         self.notes = QTextEdit()
         self.notes.setReadOnly(True)
         self.notes.setAccessibleName("更新说明")
-        root.addWidget(self.notes, 1)
+        card_layout.addWidget(self.notes, 1)
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
-        root.addWidget(self.progress)
+        card_layout.addWidget(self.progress)
         if not controller.install_supported:
             hint = QLabel("当前为源码运行，可检查和下载发行版；自动安装仅在打包程序中可用。")
+            hint.setObjectName("muted")
             hint.setWordWrap(True)
-            root.addWidget(hint)
-        if embedded:
-            root.addStretch(1)
+            card_layout.addWidget(hint)
+        card_layout.addWidget(divider())
         buttons = QHBoxLayout()
+        buttons.setSpacing(SPACING_SM)
         self.check = QPushButton("检查更新")
+        self.check.setCursor(Qt.CursorShape.PointingHandCursor)
         self.check.clicked.connect(self.client.check)
         self.action = QPushButton()
+        self.action.setObjectName("primary")
+        self.action.setCursor(Qt.CursorShape.PointingHandCursor)
         self.action.clicked.connect(self.act)
         self.cancel = QPushButton("取消下载")
+        self.cancel.setProperty("variant", "danger-outline")
+        self.cancel.setCursor(Qt.CursorShape.PointingHandCursor)
         self.cancel.clicked.connect(self.client.cancel)
         self.later = QPushButton("稍后处理")
+        self.later.setCursor(Qt.CursorShape.PointingHandCursor)
         self.later.clicked.connect(self.close)
-        for button in (self.check, self.action, self.cancel, self.later):
-            button.setAutoDefault(False)
-            buttons.addWidget(button)
-        root.addLayout(buttons)
+        for btn in (self.check, self.action, self.cancel, self.later):
+            btn.setAutoDefault(False)
+            buttons.addWidget(btn)
+        buttons.addStretch(1)
+        card_layout.addLayout(buttons)
+        box.addWidget(card)
+        root.addWidget(container)
         if embedded:
+            root.addStretch(1)
             self.later.hide()
         self._notes_version = None
         self.client.changed.connect(self.refresh)
